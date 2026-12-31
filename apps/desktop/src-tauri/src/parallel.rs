@@ -454,24 +454,30 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             };
             check_thread(&s, &thread).await?;
             let mut messages = messages;
+            let mut sources = HashMap::new();
             // A quoted message can be outside the page currently loaded.
             if messages.iter().any(|m| m.quote.is_some()) {
                 let reader = s.store_reader.read().await.clone();
                 let tid = thread.clone();
-                messages = tokio::task::spawn_blocking(move || {
+                (messages, sources) = tokio::task::spawn_blocking(move || {
                     for message in &mut messages {
                         if let Some(q) = &message.quote {
-                            if reader
-                                .get_message(&tid, &q.msg_id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|m| m.is_recalled)
-                            {
-                                message.quote = None;
+                            match reader.get_message(&tid, &q.msg_id) {
+                                Ok(Some(m)) if !m.is_recalled => {
+                                    // Reuse the existing local lookup for off-page quotes.
+                                    // Do not include attachment data or nested quotations.
+                                    sources.insert(q.msg_id.clone(), json!({
+                                        "senderId": m.sender_id, "sender": m.sender_name,
+                                        "outgoing": m.is_outgoing, "type": m.msg_type,
+                                        "text": m.text.chars().take(160).collect::<String>(),
+                                    }));
+                                }
+                                Ok(None) => {}
+                                _ => message.quote = None,
                             }
                         }
                     }
-                    messages
+                    (messages, sources)
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -496,6 +502,7 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
                                 "sender": q.sender_name,
                                 "text": text,
                                 "thumb": q.thumb_url,
+                                "source": sources.get(&q.msg_id),
                             })
                         })
                     };

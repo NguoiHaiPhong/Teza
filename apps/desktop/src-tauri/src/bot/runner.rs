@@ -150,8 +150,8 @@ fn is_generic_photo_placeholder(text: &str) -> bool {
     )
 }
 
-// A quote's thumbnail and snapshot do not establish authorship. Rebuild it
-// only from an eligible original on this account's current thread page.
+// Prefer the original in this page, then the same thread's local lookup.
+// A visible snapshot alone never authorizes a media fetch.
 fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
     for i in 0..msgs.len() {
         let Some(snapshot) = msgs[i].quote.take() else {
@@ -164,6 +164,7 @@ fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
             continue;
         }
         let Some(source) = msgs[..i].iter().find(|m| m.id == id) else {
+            msgs[i].quote = off_page_quote(&snapshot, blocked);
             continue;
         };
         if source.recalled
@@ -185,6 +186,31 @@ fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
             "photo": is_photo_msg_type(&source.msg_type),
         }));
     }
+}
+
+fn off_page_quote(snapshot: &Value, blocked: &[String]) -> Option<Value> {
+    let id = snapshot.get("msgId")?.as_str()?;
+    if let Some(source) = snapshot.get("source").filter(|s| s.is_object()) {
+        let sender = source["senderId"].as_str()?;
+        if blocked.iter().any(|s| s == sender)
+            || (!blocked.is_empty() && sender.trim().is_empty() && source["outgoing"] != true)
+        {
+            return None;
+        }
+        return Some(serde_json::json!({
+            "msgId": id, "sender": source["sender"], "text": source["text"],
+            "photo": is_photo_msg_type(source["type"].as_str()?),
+        }));
+    }
+    // Missing originals may have a valid, visible text snippet from Zalo.
+    // Do not trust thumbnail URLs or cached OCR to reconstruct missing content.
+    let text = snapshot["text"].as_str()?.trim();
+    if !blocked.is_empty() || is_generic_photo_placeholder(text) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "sender": snapshot["sender"], "text": text, "photo": false,
+    }))
 }
 
 fn cache_recognized(
@@ -231,7 +257,7 @@ fn collect_recent_photo_ids(
                 let referenced_is_photo = msgs
                     .iter()
                     .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
-                if referenced_is_photo {
+                if referenced_is_photo || q["photo"] == true {
                     push_unique(qid);
                 }
             }
@@ -1450,6 +1476,23 @@ mod tests {
                 assert!(collect_recent_photo_ids(&[&page[1]], &[&page[1]]).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn quotes_beyond_page_preserve_text_but_never_trust_unverified_images() {
+        let blocked = ["x".to_string()];
+        let mut q = serde_json::json!({"msgId":"old","sender":"A","text":"snippet","thumb":"url"});
+        let fallback = off_page_quote(&q, &[]).unwrap();
+        assert_eq!(fallback["text"], "snippet");
+        assert!(fallback.get("msgId").is_none());
+        assert!(off_page_quote(&q, &blocked).is_none());
+        q["source"] = serde_json::json!({"senderId":"x","sender":"A","outgoing":false,"text":"actual","type":"chat.photo"});
+        assert!(off_page_quote(&q, &blocked).is_none());
+        q["source"]["senderId"] = "ok".into();
+        let verified = off_page_quote(&q, &blocked).unwrap();
+        assert_eq!(verified["text"], "actual");
+        assert_eq!(verified["photo"], true);
+        assert_eq!(verified["msgId"], "old");
     }
 
     #[test]
