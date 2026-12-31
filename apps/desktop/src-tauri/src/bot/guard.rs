@@ -29,6 +29,21 @@ pub(crate) struct GuardState {
 }
 
 impl GuardState {
+    // Reserve before starting a request. A timeout may still mean the server
+    // accepted it, so it consumes capacity and cannot be retried immediately.
+    pub fn reserve_delivery(&mut self, cfg: &BotConfig, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
+        if self.is_human_takeover_active(thread_id, now_ms) { return Err("human_takeover"); }
+        self.check_rate_limit(cfg, thread_id, now_ms)?;
+        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
+        self.global_reply_ts.push_back(now_ms);
+        self.thread_reply_ts
+            .entry(thread_id.to_string())
+            .or_default()
+            .push_back(now_ms);
+
+        Ok(())
+    }
+
     pub fn record_bot_sent(&mut self, thread_id: &str, msg_id: Option<&str>, text: &str, now_ms: i64) {
         if let Some(id) = msg_id.map(str::trim).filter(|s| !s.is_empty()) {
             if self.bot_sent_set.insert(id.to_string()) {
@@ -40,13 +55,6 @@ impl GuardState {
                 }
             }
         }
-        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
-        self.global_reply_ts.push_back(now_ms);
-        self.thread_reply_ts
-            .entry(thread_id.to_string())
-            .or_default()
-            .push_back(now_ms);
-
         let norm = normalize_loop_text(text);
         if !norm.is_empty() {
             let q = self
@@ -303,21 +311,30 @@ pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option
     None
 }
 
-/// Scrub phone numbers, bank accounts, emails, and long numeric IDs before sending any query
-/// to an external search engine.
+/// Construct external queries from public topics only. No substring from the
+/// conversation, OCR text, contact memory or knowledge files is sent to search.
 pub(crate) fn scrub_web_query(raw: &str) -> String {
-    let mut out = Vec::new();
-    for token in raw.split_whitespace() {
-        if token.contains('@') && token.contains('.') {
-            continue;
-        }
-        let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
-        if digit_count >= 8 {
-            continue;
-        }
-        out.push(token);
+    let input = strip_vi_accents(raw).to_lowercase();
+    let tokens = input.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let haystack = format!(" {tokens} ");
+    let topics = [
+        ("gia vang","giá vàng hôm nay"), ("ty gia","tỷ giá hôm nay"),
+        ("thoi tiet","thời tiết hôm nay"), ("weather","weather today"),
+        ("lich thi dau","lịch thi đấu hôm nay"), ("ket qua bong da","kết quả bóng đá"),
+        ("gia xang","giá xăng hôm nay"), ("chung khoan","chứng khoán hôm nay"),
+        ("bitcoin","giá bitcoin"), ("btc","giá bitcoin"), ("usd","tỷ giá USD"),
+        ("luat moi","luật mới Việt Nam"), ("tin tuc","tin tức hôm nay"), ("news","latest news"),
+    ];
+    let Some((_, topic)) = topics.iter().find(|(key,_)| haystack.contains(&format!(" {key} "))) else {
+        return String::new();
+    };
+    let region = [("ha noi","Hà Nội"), ("ho chi minh","TP Hồ Chí Minh"), ("hai phong","Hải Phòng"),
+        ("da nang","Đà Nẵng"), ("can tho","Cần Thơ"), ("viet nam","Việt Nam")];
+    if let Some((_, city)) = region.iter().find(|(key,_)| haystack.contains(&format!(" {key} "))) {
+        format!("{topic} {city}")
+    } else {
+        topic.to_string()
     }
-    out.join(" ").chars().take(180).collect()
 }
 
 #[cfg(test)]
@@ -347,6 +364,7 @@ mod tests {
             TriggerDecision::Allow { .. }
         ));
         // Rate limit min_interval blocks immediate second reply.
+        guard.reserve_delivery(&cfg, "g1", now).unwrap();
         guard.record_bot_sent("g1", Some("m1"), "Chào bạn nhé!", now);
         assert_eq!(
             evaluate_trigger(&cfg, &mut guard, "g1", "u1", true, false, "@Bot tiếp", true, false, now + 3_000),
@@ -370,11 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_send_reserves_global_capacity_and_takeover_blocks_delivery() {
+        let cfg = BotConfig { max_replies_per_hour_global: 1, ..Default::default() };
+        let mut g = GuardState::default();
+        g.mark_human_takeover("x", 2, 100);
+        assert_eq!(g.reserve_delivery(&cfg,"x",101), Err("human_takeover"));
+        g.reserve_delivery(&cfg,"a",101).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg,"b",102), Err("global_hourly_cap"));
+    }
+
+    #[test]
     fn scrub_web_query_removes_pii_digits_and_emails() {
         let clean = scrub_web_query("giá vàng hôm nay gửi cho abc@gmail.com sdt 0912345678 stk 19034567890123");
         assert!(clean.contains("giá vàng hôm nay"));
         assert!(!clean.contains("gmail.com"));
         assert!(!clean.contains("0912345678"));
         assert!(!clean.contains("19034567890123"));
+        assert_eq!(scrub_web_query("090 111 2222 OTP 654321 thời tiết Hải Phòng"),"thời tiết hôm nay Hải Phòng");
+        assert!(scrub_web_query("Tìm trên mạng mã đơn riêng 654321").is_empty());
+        assert!(!BotConfig::default().web_search_enabled);
     }
 }

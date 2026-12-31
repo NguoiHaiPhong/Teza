@@ -12,8 +12,8 @@ const CONFIG_FILE: &str = "config.json";
 const MAX_ACTIVITY_ENTRIES: usize = 120;
 const MAX_ROLES: usize = 16;
 const MAX_THREAD_RULES: usize = 500;
-const MAX_CONTACTS: usize = 1500;
-const MAX_TOPICS: usize = 500;
+pub(crate) const MAX_CONTACTS: usize = 1500;
+pub(crate) const MAX_TOPICS: usize = 500;
 
 fn bot_dir(shared_root: &Path) -> PathBuf {
     shared_root.join(BOT_DIR)
@@ -62,6 +62,7 @@ pub(crate) fn sanitize_role(mut role: BotRolePreset) -> BotRolePreset {
 
 pub(crate) fn sanitize_config(mut cfg: BotConfig) -> BotConfig {
     cfg.profile_key = sanitize_short(&cfg.profile_key, 80);
+    cfg.ai_source_key = sanitize_short(&cfg.ai_source_key, 80);
     cfg.bot_name = sanitize_short(&cfg.bot_name, 80);
     cfg.debounce_secs = cfg.debounce_secs.clamp(1, 30);
     cfg.min_delay_ms = cfg.min_delay_ms.clamp(300, 15_000);
@@ -159,9 +160,15 @@ pub(crate) fn load_config(shared_root: &Path) -> BotConfig {
     let Ok(bytes) = std::fs::read(&path) else {
         return BotConfig::default();
     };
-    serde_json::from_slice::<BotConfig>(&bytes)
-        .map(sanitize_config)
-        .unwrap_or_default()
+    // Older builds used the foreground service implicitly. Require a fresh opt-in
+    // before routing a running Bot to an account-specific service.
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return BotConfig::default();
+    };
+    let legacy = raw.get("aiSourceKey").is_none();
+    let mut cfg = serde_json::from_value::<BotConfig>(raw).map(sanitize_config).unwrap_or_default();
+    if legacy { cfg.enabled = false; }
+    cfg
 }
 
 pub(crate) fn save_config(shared_root: &Path, cfg: &BotConfig) -> Result<BotConfig, String> {
@@ -185,9 +192,8 @@ pub(crate) fn load_memory(shared_root: &Path, profile_key: &str) -> BotMemorySto
 pub(crate) fn save_memory(
     shared_root: &Path,
     profile_key: &str,
-    store: &BotMemoryStore,
-) -> Result<(), String> {
-    let mut bounded = store.clone();
+    mut bounded: BotMemoryStore,
+) -> Result<BotMemoryStore, String> {
     while bounded.contacts.len() > MAX_CONTACTS {
         if let Some(oldest) = bounded
             .contacts
@@ -217,7 +223,7 @@ pub(crate) fn save_memory(
     let file = format!("memory_{}.json", safe_slot_token(profile_key));
     let bytes = serde_json::to_vec_pretty(&bounded).map_err(|e| e.to_string())?;
     write_private_atomic(&dir.join(file), &bytes).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(bounded)
 }
 
 pub(crate) fn load_activity(shared_root: &Path, profile_key: &str) -> Vec<BotActivityEntry> {
@@ -268,6 +274,13 @@ mod tests {
         assert_eq!(saved.debounce_secs, 30);
         assert_eq!(saved.max_delay_ms, 5000);
         assert_eq!(load_config(&temp).profile_key, "account-abc");
+        let mut legacy = serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("aiSourceKey");
+        legacy["enabled"] = serde_json::json!(true);
+        std::fs::write(bot_dir(&temp).join(CONFIG_FILE), legacy.to_string()).unwrap();
+        let migrated = load_config(&temp);
+        assert!(!migrated.enabled);
+        assert_eq!(migrated.profile_key, saved.profile_key);
 
         let mut mem = BotMemoryStore::default();
         mem.contacts.insert(
@@ -279,7 +292,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        save_memory(&temp, "account-abc", &mem).unwrap();
+        save_memory(&temp, "account-abc", mem).unwrap();
         let reloaded = load_memory(&temp, "account-abc");
         assert_eq!(reloaded.contacts.get("u1").unwrap().display_name, "Anh Hùng");
 
