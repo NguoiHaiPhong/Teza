@@ -35,6 +35,14 @@ export interface BotThreadRule {
   customNote: string;
 }
 
+export interface BotAiService {
+  profileKey: string;
+  sourceKey: string;
+  backend: string | null;
+  model: string | null;
+  error: string | null;
+}
+
 export interface BotConfig {
   aiSourceKey: string;
   webSearchEnabled: boolean;
@@ -217,6 +225,7 @@ export interface BotSimulateResult {
 
 export const botIpc = {
   available: isTauri,
+  aiService: (): Promise<BotAiService> => invoke("bot_ai_service_status"),
   getStatus: (): Promise<BotStatusSnapshot> => invoke("bot_get_status"),
   saveConfig: (config: BotConfig): Promise<BotConfig> => invoke("bot_save_config", { config }),
   emergencyStop: (stopped: boolean): Promise<BotConfig> =>

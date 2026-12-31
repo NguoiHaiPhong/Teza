@@ -51,6 +51,32 @@ pub(crate) async fn resolve(
     Ok(cfg)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServiceStatus {
+    profile_key: String,
+    source_key: String,
+    backend: Option<&'static str>,
+    model: Option<String>,
+    error: Option<String>,
+}
+
+impl ServiceStatus {
+    pub(crate) fn describe(bot: &BotConfig, resolved: Result<AiConfig, String>) -> Self {
+        let (backend, model, error) = match resolved {
+            Ok(cfg) => (Some(cfg.backend.as_str()), Some(cfg.model), None),
+            Err(reason) => (None, None, Some(reason)),
+        };
+        Self {
+            profile_key: bot.profile_key.clone(),
+            source_key: bot.ai_owner().to_owned(),
+            backend,
+            model,
+            error,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +91,30 @@ mod tests {
         assert_eq!(bot.ai_owner(), "A");
         assert_eq!(bot.profile_key, "B");
         assert!(dto.get("apiKey").is_none());
+    }
+
+    #[test]
+    fn service_summary_never_exposes_paths_or_credentials() {
+        let cfg = AiConfig {
+            api_key: "test-key".into(),
+            antigravity_path: "local-path".into(),
+            zeroclaw_token: "test-token".into(),
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let bot = BotConfig {
+            profile_key: "B".into(),
+            ai_source_key: "A".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(ServiceStatus::describe(&bot, Ok(cfg))).unwrap();
+        assert_eq!(json["profileKey"], "B");
+        assert_eq!(json["sourceKey"], "A");
+        assert_eq!(json["model"], "test-model");
+        assert_eq!(json.as_object().unwrap().len(), 5);
+        for private in ["test-key", "local-path", "test-token"] {
+            assert!(!json.to_string().contains(private));
+        }
     }
 
     #[test]

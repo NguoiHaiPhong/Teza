@@ -25,6 +25,20 @@ fn require_main_unlocked(window: &WebviewWindow, state: &AppState) -> Result<(),
 }
 
 #[tauri::command]
+pub(crate) async fn bot_ai_service_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    mgr: State<'_, BotManager>,
+) -> Result<super::ai_source::ServiceStatus, String> {
+    require_main_unlocked(&window, &state)?;
+    let cfg = mgr.config.lock().await.clone();
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let service = super::ai_source::resolve(&state, &profiles, &cfg).await;
+    require_main_unlocked(&window, &state)?;
+    Ok(super::ai_source::ServiceStatus::describe(&cfg, service))
+}
+
+#[tauri::command]
 pub(crate) async fn bot_get_status(
     window: WebviewWindow,
     state: State<'_, AppState>,

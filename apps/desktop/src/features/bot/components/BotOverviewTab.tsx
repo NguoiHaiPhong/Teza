@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { BotAiSource, useBotAiService } from "./BotAiSource";
 import {
   Bot,
   Loader2,
@@ -24,7 +25,11 @@ export function BotOverviewTab({
   onSaveConfig,
   onToggleEmergency,
   onClearTakeover,
+  aiSettingsOpen,
+  onOpenAiSettings,
 }: {
+  aiSettingsOpen: boolean;
+  onOpenAiSettings: () => void;
   config: BotConfig;
   status: BotStatusSnapshot;
   profiles: ProfileRow[];
@@ -42,6 +47,7 @@ export function BotOverviewTab({
   const [simResult, setSimResult] = useState<BotSimulateResult | null>(null);
 
   const border = "1px solid var(--border-subtle)";
+  const aiService = useBotAiService(config, aiSettingsOpen);
   const selectedProfile = profiles.find((p) => p.key === config.profileKey);
   const primaryProfile = profiles.find((p) => p.active);
 
@@ -100,7 +106,7 @@ export function BotOverviewTab({
             <button
               type="button"
               data-testid="bot-master-toggle"
-              disabled={saving || !config.profileKey}
+              disabled={saving || !config.profileKey || (!config.enabled && (!aiService || !!aiService.error))}
               onClick={() => void onSaveConfig({ ...config, enabled: !config.enabled })}
               className="rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-45"
               style={{
@@ -183,6 +189,8 @@ export function BotOverviewTab({
             />
           </label>
         </div>
+        <BotAiSource config={config} service={aiService} profiles={profiles} saving={saving}
+          onSaveConfig={onSaveConfig} onOpenAiSettings={onOpenAiSettings} />
       </div>
 
       {/* Default routing & Safety Guardrails */}

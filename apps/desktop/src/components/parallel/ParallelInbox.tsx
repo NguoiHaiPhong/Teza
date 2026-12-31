@@ -25,6 +25,8 @@ type Props = {
   target: Target;
   memory: InboxMemory;
   profilesState: ProfilesStoreState;
+  aiSettingsOpen: boolean;
+  onOpenAiSettings: () => void;
   recallMode: RecalledMessageDisplayMode;
   close: () => void;
   onOpenMainThread?: (threadId: string) => void;
@@ -35,6 +37,8 @@ export function ParallelInbox({
   target,
   memory,
   profilesState,
+  aiSettingsOpen,
+  onOpenAiSettings,
   recallMode,
   close,
   onOpenMainThread,
@@ -274,6 +278,8 @@ export function ParallelInbox({
         <BotStudio
           profiles={roster}
           initialProfileKey={botProfileKey}
+          aiSettingsOpen={aiSettingsOpen}
+          onOpenAiSettings={onOpenAiSettings}
           onBack={() => {
             setBotStudioOpen(false);
             setDashboardOpen(true);

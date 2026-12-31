@@ -26,10 +26,14 @@ type BotTabId = "overview" | "roles" | "memory" | "queue";
 export function BotStudio({
   profiles,
   initialProfileKey,
+  aiSettingsOpen,
+  onOpenAiSettings,
   onBack,
 }: {
   profiles: ProfileRow[];
   initialProfileKey?: string;
+  aiSettingsOpen: boolean;
+  onOpenAiSettings: () => void;
   onBack: () => void;
 }) {
   const [status, setStatus] = useState<BotStatusSnapshot | null>(null);
@@ -229,6 +233,9 @@ export function BotStudio({
             </div>
           ) : activeTab === "overview" ? (
             <BotOverviewTab
+              key={status.config.profileKey + "/" + status.config.aiSourceKey}
+              aiSettingsOpen={aiSettingsOpen}
+              onOpenAiSettings={onOpenAiSettings}
               config={status.config}
               status={status}
               profiles={profiles}

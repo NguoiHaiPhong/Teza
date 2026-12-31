@@ -801,6 +801,11 @@ export default function App({
           {...parallel}
           target={parallel.target}
           profilesState={profilesState}
+          aiSettingsOpen={preferences.settingsOpen}
+          onOpenAiSettings={() => {
+            preferences.setSettingsInitialTab("ai");
+            setSettingsOpen(true);
+          }}
           recallMode={preferences.recalledDisplayMode}
           onViewStateChange={setParallelView}
           onOpenMainThread={(tid) => {
