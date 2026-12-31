@@ -129,6 +129,8 @@ impl Default for BotThreadRule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotConfig {
+    /// Empty means use the Bot owner's service. No provider secrets in this file.
+    pub ai_source_key: String,
     pub web_search_enabled: bool,
     pub enabled: bool,
     pub emergency_stopped: bool,
@@ -172,6 +174,7 @@ impl Default for BotConfig {
         Self {
             enabled: false,
             emergency_stopped: false,
+            ai_source_key: String::new(),
             web_search_enabled: false,
             profile_key: String::new(),
             bot_name: String::new(),

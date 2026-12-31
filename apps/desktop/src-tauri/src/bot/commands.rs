@@ -384,5 +384,5 @@ pub(crate) async fn bot_test_simulate(
     request: BotSimulateRequest,
 ) -> Result<BotSimulateResult, String> {
     require_main_unlocked(&window, &state)?;
-    run_simulation(&state, &mgr, request).await
+    run_simulation(&state, &mgr, &window.state::<crate::profiles::Profiles>(), request).await
 }

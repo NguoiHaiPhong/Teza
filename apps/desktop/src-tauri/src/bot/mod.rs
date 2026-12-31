@@ -1,6 +1,7 @@
 //! Multi-Role Autonomous Bot subsystem (`agy` ACP + 3-Tier Memory + Knowledge Packs + Guardrails).
 //! Runs cleanly inside the foreground parent process, routing reads/sends through the isolated
 //! multi-account worker pipe so single-account users incur zero overhead when Bot is disabled.
+pub(crate) mod ai_source;
 pub(crate) mod commands;
 pub(crate) mod guard;
 pub(crate) mod knowledge;
@@ -118,6 +119,18 @@ impl BotManager {
         next = storage::sanitize_config(next);
         let switched = cfg.profile_key != next.profile_key;
         if switched {
+            next.ai_source_key.clear();
+        }
+        if next.ai_source_key == next.profile_key {
+            next.ai_source_key.clear();
+        }
+        let source_changed = next.ai_source_key != cfg.ai_source_key;
+        if source_changed {
+            next.enabled = false;
+            next.fast_model.clear();
+            next.smart_model.clear();
+        }
+        if switched {
             next.enabled = false;
             next.web_search_enabled = false;
             next.thread_rules.clear();
@@ -138,6 +151,9 @@ impl BotManager {
         if next.emergency_stopped { cfg.emergency_stopped = true; }
         if !next.enabled { cfg.enabled = false; }
         let saved = result?;
+        if source_changed {
+            self.pending_drafts.lock().await.clear();
+        }
         if switched {
             *self.memory.lock().await = load_memory(root, &saved.profile_key);
             *self.activity.lock().await = load_activity(root, &saved.profile_key);
@@ -227,9 +243,12 @@ mod lifecycle_tests {
             assert!(manager.permit(0, "A").await.is_some());
             manager.guard.lock().await.mark_human_takeover("shared", 2, 0);
             manager.seen_thread_ts.lock().await.insert("shared".into(), 12);
+            cfg.ai_source_key = "A".into();
             cfg.profile_key = "B".into();
             let saved = manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
             assert!(!saved.enabled);
+            assert!(saved.ai_source_key.is_empty());
+            cfg.ai_source_key.clear();
             assert!(manager.require_memory_owner("A").await.is_err());
             assert!(manager.require_memory_owner("").await.is_err());
             assert!(manager.require_memory_owner("B").await.is_ok());

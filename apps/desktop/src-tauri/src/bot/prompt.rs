@@ -126,6 +126,7 @@ LUÔN trả về DUY NHẤT một khối JSON hợp lệ (không markdown bao ng
 
 pub(crate) async fn invoke_sandboxed_ai(
     state: &AppState,
+    base_cfg: AiConfig,
     system_prompt: String,
     user_prompt: &str,
     preferred_model: &str,
@@ -133,10 +134,7 @@ pub(crate) async fn invoke_sandboxed_ai(
     session_slug: &str,
     cancel: &AiCancelToken,
 ) -> Result<(String, String), String> {
-    let base_cfg = state.ai_config.lock().await.clone();
-    if !base_cfg.enabled {
-        return Err("Trợ lý AI chưa được bật trong Cài đặt → Trợ lý AI.".into());
-    }
+    super::ai_source::configured(&base_cfg)?;
     let relay = state.relay_cfg.lock().await.clone();
 
     // Always force fully isolated sandboxed config for Bot turns: ZERO MCP tools, DENY all system permissions.
@@ -194,6 +192,7 @@ pub(crate) async fn invoke_sandboxed_ai(
 pub(crate) async fn run_simulation(
     state: &AppState,
     mgr: &BotManager,
+    profiles: &crate::profiles::Profiles,
     req: BotSimulateRequest,
 ) -> Result<BotSimulateResult, String> {
     let started = Instant::now();
@@ -211,6 +210,7 @@ pub(crate) async fn run_simulation(
     drop(lease);
     let memory_used = !memory_ctx.is_empty();
 
+    let service = super::ai_source::resolve(state, profiles, &cfg).await?;
     let allow_web = cfg.web_search_enabled && role.allow_web_search
         && req.allow_web_search.unwrap_or(true);
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &req.message_text, 4);
@@ -286,6 +286,7 @@ pub(crate) async fn run_simulation(
     let cancel = AiCancelToken::new();
     let (raw_text, model_used) = invoke_sandboxed_ai(
         state,
+        service,
         system_prompt,
         &user_prompt,
         preferred,

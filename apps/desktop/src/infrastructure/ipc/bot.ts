@@ -36,6 +36,7 @@ export interface BotThreadRule {
 }
 
 export interface BotConfig {
+  aiSourceKey: string;
   webSearchEnabled: boolean;
   enabled: boolean;
   emergencyStopped: boolean;

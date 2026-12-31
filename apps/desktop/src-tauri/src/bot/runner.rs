@@ -412,16 +412,23 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         cfg.smart_model.as_str()
     };
 
-    let ai_res = invoke_sandboxed_ai(
-        &state,
-        system_prompt,
-        &prompt,
-        preferred,
-        fallback,
-        &format!("bot-turn-{slot}-{thread_id}"),
-        &cancel,
-    )
-    .await;
+    let profiles = app.state::<crate::profiles::Profiles>();
+    let ai_res = match super::ai_source::resolve(&state, &profiles, &cfg).await {
+        Ok(service) => {
+            if mgr.permit(ticket, &slot).await.is_none() { return; }
+            invoke_sandboxed_ai(
+                &state,
+                service,
+                system_prompt,
+                &prompt,
+                preferred,
+                fallback,
+                &format!("bot-turn-{}-{slot}-{thread_id}", cfg.ai_owner()),
+                &cancel,
+            ).await
+        }
+        Err(error) => Err(error),
+    };
 
     let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
