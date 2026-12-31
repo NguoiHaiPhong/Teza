@@ -16,7 +16,7 @@ import {
   type BotStatusSnapshot,
 } from "../../../infrastructure/ipc/bot";
 import type { ProfileRow } from "../../../infrastructure/ipc/profiles";
-import { botActionMeta, botEmergencyAction, formatMinutesLeft } from "../domain/botHelpers";
+import { botActionMeta, botEmergencyAction, commitBotModelDraft, formatMinutesLeft } from "../domain/botHelpers";
 
 export function BotOverviewTab({
   config,
@@ -44,8 +44,8 @@ export function BotOverviewTab({
   // Buffer text & numeric inputs locally so typing spaces ("Long Vũ") or clearing digits
   // never triggers mid-keystroke trim/clamping or cancels live Bot turns.
   const [botNameDraft, setBotNameDraft] = useState(config.botName);
-  const [fastModelDraft, setFastModelDraft] = useState(config.fastModel);
-  const [smartModelDraft, setSmartModelDraft] = useState(config.smartModel);
+  const [fastModelDraft, setFastModelDraft] = useState<string | null>(null);
+  const [smartModelDraft, setSmartModelDraft] = useState<string | null>(null);
   const [debounceDraft, setDebounceDraft] = useState(String(config.debounceSecs));
   const [takeoverDraft, setTakeoverDraft] = useState(String(config.humanTakeoverMins));
   const [maxHourDraft, setMaxHourDraft] = useState(String(config.maxRepliesPerHourPerThread));
@@ -53,8 +53,6 @@ export function BotOverviewTab({
   const [takeoverError, setTakeoverError] = useState("");
 
   useEffect(() => { setBotNameDraft(config.botName); }, [config.botName]);
-  useEffect(() => { setFastModelDraft(config.fastModel); }, [config.fastModel]);
-  useEffect(() => { setSmartModelDraft(config.smartModel); }, [config.smartModel]);
   useEffect(() => { setDebounceDraft(String(config.debounceSecs)); }, [config.debounceSecs]);
   useEffect(() => { setTakeoverDraft(String(config.humanTakeoverMins)); }, [config.humanTakeoverMins]);
   useEffect(() => { setMaxHourDraft(String(config.maxRepliesPerHourPerThread)); }, [config.maxRepliesPerHourPerThread]);
@@ -75,13 +73,9 @@ export function BotOverviewTab({
   const locked = saving || checkingAi;
   const emergencyAction = botEmergencyAction(config.emergencyStopped, saving, checkingAi);
 
-  function commitTextField(
-    field: "botName" | "fastModel" | "smartModel",
-    raw: string,
-  ) {
-    const trimmed = raw.trim();
-    if (trimmed === config[field]) return;
-    void onSaveConfig({ ...config, [field]: trimmed });
+  function commitBotName() {
+    const botName = botNameDraft.trim();
+    if (botName !== config.botName) void onSaveConfig({ ...config, botName });
   }
 
   function commitNumberField(
@@ -283,7 +277,7 @@ export function BotOverviewTab({
               disabled={locked}
               value={botNameDraft}
               onChange={(e) => setBotNameDraft(e.currentTarget.value)}
-              onBlur={() => commitTextField("botName", botNameDraft)}
+              onBlur={commitBotName}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
@@ -400,9 +394,14 @@ export function BotOverviewTab({
               <input
                 type="text"
                 disabled={config.enabled || locked}
-                value={fastModelDraft}
+                value={fastModelDraft ?? config.fastModel}
                 onChange={(e) => setFastModelDraft(e.currentTarget.value)}
-                onBlur={() => commitTextField("fastModel", fastModelDraft)}
+                onBlur={() => void commitBotModelDraft(
+                  fastModelDraft,
+                  config.fastModel,
+                  (model) => onSaveConfig({ ...config, fastModel: model }),
+                  () => setFastModelDraft(null),
+                )}
                 onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
                 placeholder="Dùng mô hình mặc định"
                 className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
@@ -415,9 +414,14 @@ export function BotOverviewTab({
               <input
                 type="text"
                 disabled={config.enabled || locked}
-                value={smartModelDraft}
+                value={smartModelDraft ?? config.smartModel}
                 onChange={(e) => setSmartModelDraft(e.currentTarget.value)}
-                onBlur={() => commitTextField("smartModel", smartModelDraft)}
+                onBlur={() => void commitBotModelDraft(
+                  smartModelDraft,
+                  config.smartModel,
+                  (model) => onSaveConfig({ ...config, smartModel: model }),
+                  () => setSmartModelDraft(null),
+                )}
                 onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
                 placeholder="Dùng mô hình mặc định"
                 className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
