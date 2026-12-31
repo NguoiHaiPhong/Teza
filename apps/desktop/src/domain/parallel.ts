@@ -49,6 +49,8 @@ export type Target = {
   step?: number;
   manage?: boolean;
   addAccount?: boolean;
+  botStudio?: boolean;
+  botProfileKey?: string;
 };
 
 export function reorderAccountKeys(keys: readonly string[], fromIndex: number, toIndex: number): string[] {

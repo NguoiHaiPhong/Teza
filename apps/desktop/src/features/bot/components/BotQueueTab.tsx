@@ -1,0 +1,186 @@
+import { useState } from "react";
+import { AlertTriangle, CheckCircle2, Clock, SendHorizontal, X } from "lucide-react";
+import type {
+  BotActivityEntry,
+  BotHandoffAlert,
+  BotPendingDraft,
+} from "../../../infrastructure/ipc/bot";
+import { botActionMeta } from "../domain/botHelpers";
+
+export function BotQueueTab({
+  drafts,
+  handoffs,
+  activity,
+  onApproveDraft,
+  onDismissDraft,
+  onResolveHandoff,
+}: {
+  drafts: BotPendingDraft[];
+  handoffs: BotHandoffAlert[];
+  activity: BotActivityEntry[];
+  onApproveDraft: (draftId: string, editedText: string) => Promise<void>;
+  onDismissDraft: (draftId: string) => Promise<void>;
+  onResolveHandoff: (handoffId: string) => Promise<void>;
+}) {
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const border = "1px solid var(--border-subtle)";
+  const openHandoffs = handoffs.filter((h) => !h.resolved);
+
+  return (
+    <div className="space-y-5">
+      {/* Handoff alerts (Human Escalation) */}
+      {openHandoffs.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "#fb923c" }}>
+            <AlertTriangle size={14} />
+            Cần chủ nhân xử lý trực tiếp ({openHandoffs.length})
+          </h3>
+          {openHandoffs.map((h) => (
+            <div
+              key={h.id}
+              className="flex items-start justify-between gap-3 rounded-2xl p-3.5 text-xs"
+              style={{
+                background: "rgba(249,115,22,0.1)",
+                border: "1px solid rgba(249,115,22,0.35)",
+              }}
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {h.threadTitle} · {h.senderName}
+                </div>
+                <div className="font-medium" style={{ color: "#fb923c" }}>{h.reason}</div>
+                <p style={{ color: "var(--text-secondary)" }}>{h.summary}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void onResolveHandoff(h.id)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl px-3 py-1.5 font-semibold"
+                style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
+              >
+                <CheckCircle2 size={13} /> Đã xử lý
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Co-pilot pending approval queue */}
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
+          Nháp chờ duyệt gửi (Chế độ Co-pilot · {drafts.length})
+        </h3>
+        {drafts.length === 0 ? (
+          <div className="rounded-2xl p-6 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
+            Chưa có bản nháp nào đang chờ duyệt. Khi hội thoại ở chế độ <strong>Chờ duyệt</strong>, Bot sẽ soạn sẵn tại đây để bạn sửa hoặc bấm Gửi 1 chạm.
+          </div>
+        ) : (
+          drafts.map((d) => {
+            const text = edits[d.id] ?? d.replyText;
+            return (
+              <div key={d.id} className="space-y-2.5 rounded-2xl p-4 text-xs" style={{ background: "var(--bg-surface)", border }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                      {d.threadTitle}
+                    </span>
+                    <span className="mx-1.5 opacity-60">·</span>
+                    <span style={{ color: "var(--text-secondary)" }}>{d.senderName}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10.5px]">
+                    <span className="rounded-full px-2 py-0.5 font-medium" style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}>
+                      {d.roleName}
+                    </span>
+                    {d.usedWebSearch && <span className="rounded-full px-2 py-0.5 bg-emerald-500/15 text-emerald-400">Web</span>}
+                    {d.usedKnowledge && <span className="rounded-full px-2 py-0.5 bg-purple-500/15 text-purple-400">Tài liệu</span>}
+                    {d.usedOcr && <span className="rounded-full px-2 py-0.5 bg-sky-500/15 text-sky-400">OCR ảnh</span>}
+                  </div>
+                </div>
+                <div className="rounded-xl px-3 py-2 text-[11px]" style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}>
+                  Tin đến: "{d.triggerPreview}"
+                </div>
+                <textarea
+                  rows={3}
+                  value={text}
+                  onChange={(e) => setEdits((prev) => ({ ...prev, [d.id]: e.currentTarget.value }))}
+                  className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
+                  style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={sendingId === d.id}
+                    onClick={() => void onDismissDraft(d.id)}
+                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <X size={13} /> Bỏ qua
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingId === d.id}
+                    onClick={async () => {
+                      setSendingId(d.id);
+                      try {
+                        await onApproveDraft(d.id, text);
+                      } finally {
+                        setSendingId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 font-semibold"
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    <SendHorizontal size={13} /> Duyệt & Gửi ngay
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Recent Bot Activity Log */}
+      <div className="space-y-2">
+        <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
+          <Clock size={13} />
+          Nhật ký hoạt động gần đây ({activity.length})
+        </h3>
+        {activity.length === 0 ? (
+          <div className="rounded-2xl p-6 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
+            Chưa có hoạt động Bot nào được ghi nhận.
+          </div>
+        ) : (
+          <div className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
+            {activity.slice(0, 40).map((a) => {
+              const meta = botActionMeta(a.action, a.status);
+              const time = new Date(a.ts).toLocaleTimeString("vi-VN", {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              });
+              return (
+                <div key={a.id} className="flex items-start justify-between gap-3 rounded-xl px-3 py-2 text-xs" style={{ background: "var(--bg-surface)", border }}>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>{a.threadTitle}</span>
+                      <span className="rounded-full px-2 py-0.5 text-[10px] font-semibold" style={{ background: "var(--bg-sidebar)", color: meta.color }}>
+                        {meta.label}
+                      </span>
+                      <span className="text-[10.5px]" style={{ color: "var(--text-secondary)" }}>{a.roleName}</span>
+                    </div>
+                    {a.preview && <p className="truncate" style={{ color: "var(--text-secondary)" }}>{a.preview}</p>}
+                    {a.detail && <p className="text-[11px]" style={{ color: "var(--danger-text)" }}>{a.detail}</p>}
+                  </div>
+                  <div className="shrink-0 text-right text-[10.5px] tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                    <div>{time}</div>
+                    {a.latencyMs > 0 && <div>{a.latencyMs} ms</div>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

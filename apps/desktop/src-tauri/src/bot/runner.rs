@@ -1,0 +1,735 @@
+//! Live Bot event runner: profile dirty listener, per-thread message debouncing,
+//! Human Takeover detection, Auto/Copilot execution, and reply dispatch via worker pipe.
+use serde::Deserialize;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+use zalo_core::ai::AiCancelToken;
+
+use crate::parallel::{self, Query};
+use crate::AppState;
+
+use super::guard::{detect_handoff_keyword, evaluate_trigger, message_mentions_bot, TriggerDecision};
+use super::knowledge::{format_knowledge_hits_for_prompt, search_knowledge_dir};
+use super::memory::{
+    build_memory_context, now_ms, update_contact_observation, update_topic_observation,
+};
+use super::ocr_helper::extract_ocr_text_from_data_url;
+use super::prompt::{build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role};
+use super::storage::{save_activity, save_memory};
+use super::types::{
+    BotActivityEntry, BotHandoffAlert, BotPendingDraft, BotReplyMode, BotRoleKind,
+};
+use super::web_search::{format_web_hits_for_prompt, needs_web_search, search_web_snippets};
+use super::BotManager;
+
+/// Inspect the bot profile's snapshot after a `DIRTY` signal and schedule debounced replies
+/// for any threads with new unread incoming messages.
+pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
+    let mgr = app.state::<BotManager>();
+    let cfg = mgr.config.lock().await.clone();
+    if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != slot {
+        return;
+    }
+
+    let Ok(list_val) = parallel::query_profile_internal(&app, &slot, Query::List).await else {
+        return;
+    };
+    let epoch = list_val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+    let Some(rows) = list_val.get("rows").and_then(Value::as_array) else {
+        return;
+    };
+
+    // On first poll after enabling, baseline existing timestamps so historical threads don't fire.
+    let mut baseline = mgr.seen_thread_ts.lock().await;
+    if baseline.is_empty() {
+        for r in rows {
+            if let (Some(id), Some(ts)) = (
+                r.get("id").and_then(Value::as_str),
+                r.get("ts").and_then(Value::as_i64),
+            ) {
+                baseline.insert(id.to_string(), ts);
+            }
+        }
+        return;
+    }
+
+    let mut changed: Vec<(String, String, String, i64)> = Vec::new();
+    for r in rows {
+        let Some(tid) = r.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
+        let prev_ts = baseline.get(tid).copied().unwrap_or(0);
+        if ts > prev_ts {
+            baseline.insert(tid.to_string(), ts);
+            let title = r.get("title").and_then(Value::as_str).unwrap_or(tid).to_string();
+            let kind = r.get("kind").and_then(Value::as_str).unwrap_or("direct").to_string();
+            changed.push((tid.to_string(), title, kind, ts));
+        }
+    }
+    drop(baseline);
+
+    for (tid, title, kind, _) in changed.into_iter().take(6) {
+        schedule_thread_debounce(app.clone(), slot.clone(), epoch, tid, title, kind).await;
+    }
+}
+
+async fn schedule_thread_debounce(
+    app: AppHandle,
+    slot: String,
+    epoch: u64,
+    thread_id: String,
+    thread_title: String,
+    kind: String,
+) {
+    let mgr = app.state::<BotManager>();
+    let debounce_secs = mgr.config.lock().await.debounce_secs;
+    let seq = {
+        let mut timers = mgr.debounce_seq.lock().await;
+        let next = timers.get(&thread_id).copied().unwrap_or(0).saturating_add(1);
+        timers.insert(thread_id.clone(), next);
+        next
+    };
+
+    let app_run = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(debounce_secs)).await;
+        let mgr = app_run.state::<BotManager>();
+        let still_latest = {
+            let mut timers = mgr.debounce_seq.lock().await;
+            if timers.get(&thread_id).copied() == Some(seq) {
+                timers.remove(&thread_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !still_latest {
+            return;
+        }
+        process_thread_turn(app_run, slot, epoch, thread_id, thread_title, kind).await;
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParallelPageMsg {
+    id: String,
+    outgoing: bool,
+    sender: String,
+    #[serde(default)]
+    sender_id: String,
+    text: String,
+    recalled: bool,
+    #[serde(rename = "type")]
+    msg_type: String,
+    #[serde(default)]
+    quote: Option<Value>,
+}
+
+async fn process_thread_turn(
+    app: AppHandle,
+    slot: String,
+    epoch: u64,
+    thread_id: String,
+    thread_title: String,
+    kind: String,
+) {
+    let started = Instant::now();
+    let mgr = app.state::<BotManager>();
+    let state = app.state::<AppState>();
+    let cfg = mgr.config.lock().await.clone();
+    if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != slot {
+        return;
+    }
+
+    let Ok(page_val) = parallel::query_profile_internal(
+        &app,
+        &slot,
+        Query::Page {
+            epoch,
+            thread: thread_id.clone(),
+            before: None,
+            local_only: true,
+        },
+    )
+    .await
+    else {
+        return;
+    };
+
+    let msgs: Vec<ParallelPageMsg> = page_val
+        .get("messages")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        return;
+    }
+
+    let now = now_ms();
+    // Human Takeover check: if the latest message is outgoing and NOT sent by the bot, pause this thread.
+    if let Some(last) = msgs.last() {
+        if last.outgoing {
+            let mut guard = mgr.guard.lock().await;
+            if !guard.is_bot_sent_id(&last.id) {
+                guard.mark_human_takeover(&thread_id, cfg.human_takeover_mins, now);
+                drop(guard);
+                mgr.push_activity(
+                    &app,
+                    &slot,
+                    BotActivityEntry {
+                        id: format!("act-{now}"),
+                        ts: now,
+                        thread_id: thread_id.clone(),
+                        thread_title,
+                        sender_name: "Chủ tài khoản".into(),
+                        role_name: "-".into(),
+                        action: "human_takeover".into(),
+                        status: "paused".into(),
+                        preview: format!(
+                            "Tạm nghỉ {} phút do chủ nhân vừa trả lời tay",
+                            cfg.human_takeover_mins
+                        ),
+                        detail: String::new(),
+                        latency_ms: 0,
+                    },
+                )
+                .await;
+            }
+            return;
+        }
+    }
+
+    let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
+    let mut new_incoming: Vec<&ParallelPageMsg> = Vec::new();
+    for m in msgs.iter().rev() {
+        if m.outgoing || m.recalled {
+            break;
+        }
+        if last_handled_id.as_deref() == Some(m.id.as_str()) {
+            break;
+        }
+        new_incoming.push(m);
+    }
+    new_incoming.reverse();
+    if new_incoming.is_empty() {
+        return;
+    }
+
+    let latest_msg = *new_incoming.last().unwrap();
+    mgr.last_handled_msg_id
+        .lock()
+        .await
+        .insert(thread_id.clone(), latest_msg.id.clone());
+
+    let combined_text: String = new_incoming
+        .iter()
+        .map(|m| m.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sender_id = if !latest_msg.sender_id.trim().is_empty() {
+        latest_msg.sender_id.clone()
+    } else {
+        thread_id.clone()
+    };
+    let sender_name = if latest_msg.sender.trim().is_empty() {
+        thread_title.clone()
+    } else {
+        latest_msg.sender.clone()
+    };
+
+    let bot_name = if cfg.bot_name.trim().is_empty() {
+        "Teza Bot".to_string()
+    } else {
+        cfg.bot_name.clone()
+    };
+    let mentioned = message_mentions_bot(&combined_text, &bot_name);
+    let replied_to_bot = new_incoming.iter().any(|m| {
+        m.quote
+            .as_ref()
+            .and_then(|q| q.get("sender"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(&bot_name))
+    });
+
+    let decision = {
+        let mut guard = mgr.guard.lock().await;
+        evaluate_trigger(
+            &cfg,
+            &mut guard,
+            &thread_id,
+            &sender_id,
+            kind == "group",
+            kind == "cloud",
+            &combined_text,
+            mentioned,
+            replied_to_bot,
+            now,
+        )
+    };
+    let TriggerDecision::Allow {
+        role_id,
+        reply_mode,
+        needs_smart_gate,
+    } = decision
+    else {
+        return;
+    };
+
+    let role = select_role(&cfg, &role_id).clone();
+    let custom_note = cfg
+        .thread_rules
+        .get(&thread_id)
+        .map(|r| r.custom_note.clone())
+        .unwrap_or_default();
+
+    // Update heuristic contact style passively on every accepted incoming batch.
+    {
+        let mut mem = mgr.memory.lock().await;
+        let texts: Vec<String> = new_incoming
+            .iter()
+            .map(|m| m.text.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        update_contact_observation(&mut mem, &sender_id, &sender_name, &texts, None);
+        let _ = save_memory(&state.shared_root, &slot, &mem);
+    }
+
+    // Immediate keyword handoff check
+    if let Some(kw) = detect_handoff_keyword(&combined_text, &role) {
+        let reason = format!("Từ khóa yêu cầu người thật: {kw}");
+        mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
+            .await;
+        let holding = "Mình đã tiếp nhận và báo ngay cho người phụ trách vào hỗ trợ bạn trực tiếp nhé!";
+        if reply_mode == BotReplyMode::Auto {
+            let _ = execute_send_reply(
+                &app,
+                &slot,
+                epoch,
+                &thread_id,
+                holding,
+                Some(latest_msg.id.clone()),
+                None,
+            )
+            .await;
+        }
+        return;
+    }
+
+    let cancel = AiCancelToken::new();
+    let turn_id = format!("bot-{}-{now}", thread_id);
+    mgr.active_cancels
+        .lock()
+        .await
+        .insert(turn_id.clone(), cancel.clone());
+    let _ = app.emit_to("main", "teza://bot-status", &slot);
+
+    // Phase 3: Optional Image OCR on newest image message
+    let mut ocr_text = String::new();
+    if role.allow_image_ocr {
+        if let Some(img_msg) = new_incoming.iter().rev().find(|m| {
+            let mt = m.msg_type.to_ascii_lowercase();
+            mt.contains("photo") || mt.contains("image")
+        }) {
+            if let Ok(media_val) = parallel::query_profile_internal(
+                &app,
+                &slot,
+                Query::Media {
+                    epoch,
+                    thread: thread_id.clone(),
+                    msg_id: img_msg.id.clone(),
+                    thumb: false,
+                },
+            )
+            .await
+            {
+                if let Some(data_url) = media_val.get("dataUrl").and_then(Value::as_str) {
+                    if let Some(extracted) = extract_ocr_text_from_data_url(&state, data_url).await {
+                        ocr_text = extracted;
+                    }
+                }
+            }
+        }
+    }
+
+    let lookup_query = if ocr_text.is_empty() {
+        combined_text.clone()
+    } else {
+        format!("{combined_text} {ocr_text}")
+    };
+    let kb_hits = search_knowledge_dir(&role.knowledge_dir, &lookup_query, 4);
+    let web_hits = if role.allow_web_search
+        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&lookup_query))
+    {
+        search_web_snippets(&lookup_query, 4).await
+    } else {
+        Vec::new()
+    };
+
+    let memory_ctx = {
+        let mem = mgr.memory.lock().await;
+        let sender_ids: Vec<String> = msgs
+            .iter()
+            .rev()
+            .take(12)
+            .filter(|m| !m.outgoing)
+            .map(|m| {
+                if !m.sender_id.trim().is_empty() {
+                    m.sender_id.clone()
+                } else {
+                    thread_id.clone()
+                }
+            })
+            .collect();
+        build_memory_context(&mem, &thread_id, &sender_ids)
+    };
+
+    let mut prompt = String::new();
+    if !memory_ctx.is_empty() {
+        prompt.push_str(&memory_ctx);
+        prompt.push_str("\n\n");
+    }
+    if !kb_hits.is_empty() {
+        prompt.push_str(&format_knowledge_hits_for_prompt(&kb_hits));
+        prompt.push('\n');
+    }
+    if !web_hits.is_empty() {
+        prompt.push_str(&format_web_hits_for_prompt(&web_hits));
+        prompt.push('\n');
+    }
+    prompt.push_str("[Lịch sử hội thoại gần nhất]\n");
+    for m in msgs.iter().rev().take(20).rev() {
+        if m.recalled || m.text.trim().is_empty() {
+            continue;
+        }
+        let who = if m.outgoing { bot_name.as_str() } else { m.sender.as_str() };
+        prompt.push_str(&format!(
+            "{}: {}\n",
+            who,
+            m.text.trim().replace('\n', " ").chars().take(240).collect::<String>()
+        ));
+    }
+    if !ocr_text.is_empty() {
+        prompt.push_str(&format!("\n[Chữ đọc từ ảnh gửi kèm (OCR)]:\n{ocr_text}\n"));
+    }
+    prompt.push_str(&format!(
+        "\n[Tin nhắn mới cần xử lý từ {}]:\n{}",
+        sender_name,
+        if combined_text.is_empty() { "[Ảnh gửi kèm]" } else { &combined_text }
+    ));
+
+    let system_prompt = build_bot_system_prompt(
+        &bot_name,
+        &role,
+        kind == "group",
+        &thread_title,
+        &custom_note,
+        needs_smart_gate,
+    );
+
+    let use_smart = !web_hits.is_empty()
+        || !kb_hits.is_empty()
+        || !ocr_text.is_empty()
+        || role.kind == BotRoleKind::TechAssistant
+        || role.kind == BotRoleKind::SalesCskh;
+    let preferred = if use_smart && !cfg.smart_model.is_empty() {
+        cfg.smart_model.as_str()
+    } else {
+        cfg.fast_model.as_str()
+    };
+    let fallback = if preferred == cfg.smart_model {
+        cfg.fast_model.as_str()
+    } else {
+        cfg.smart_model.as_str()
+    };
+
+    let ai_res = invoke_sandboxed_ai(
+        &state,
+        system_prompt,
+        &prompt,
+        preferred,
+        fallback,
+        &format!("bot-turn-{slot}-{thread_id}"),
+        &cancel,
+    )
+    .await;
+
+    mgr.active_cancels.lock().await.remove(&turn_id);
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let Ok((raw_reply, _model)) = ai_res else {
+        let err_str = ai_res.err().unwrap_or_default();
+        mgr.push_activity(
+            &app,
+            &slot,
+            BotActivityEntry {
+                id: format!("act-err-{}", now_ms()),
+                ts: now_ms(),
+                thread_id,
+                thread_title,
+                sender_name,
+                role_name: role.name,
+                action: "error".into(),
+                status: "failed".into(),
+                preview: "Không tạo được phản hồi (im lặng an toàn)".into(),
+                detail: err_str.chars().take(240).collect(),
+                latency_ms,
+            },
+        )
+        .await;
+        return;
+    };
+
+    let parsed = parse_bot_decision(&raw_reply);
+    if parsed.style_note.is_some() || parsed.topic_note.is_some() {
+        let mut mem = mgr.memory.lock().await;
+        if parsed.style_note.is_some() {
+            update_contact_observation(
+                &mut mem,
+                &sender_id,
+                &sender_name,
+                &[],
+                parsed.style_note.as_deref(),
+            );
+        }
+        if parsed.topic_note.is_some() {
+            update_topic_observation(
+                &mut mem,
+                &thread_id,
+                &thread_title,
+                parsed.topic_note.as_deref(),
+                new_incoming.len() as u32,
+            );
+        }
+        let _ = save_memory(&state.shared_root, &slot, &mem);
+    }
+
+    if parsed.action == "ignore" {
+        mgr.push_activity(
+            &app,
+            &slot,
+            BotActivityEntry {
+                id: format!("act-ign-{}", now_ms()),
+                ts: now_ms(),
+                thread_id,
+                thread_title,
+                sender_name,
+                role_name: role.name,
+                action: "ignore".into(),
+                status: "skipped".into(),
+                preview: "Chọn im lặng không chen ngang".into(),
+                detail: String::new(),
+                latency_ms,
+            },
+        )
+        .await;
+        return;
+    }
+
+    if parsed.action == "handoff" {
+        let reason = parsed
+            .handoff_reason
+            .clone()
+            .unwrap_or_else(|| "Bot đề nghị người thật hỗ trợ".into());
+        mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
+            .await;
+    }
+
+    let quote_id = if parsed.action == "quote_reply" || kind == "group" {
+        Some(latest_msg.id.clone())
+    } else {
+        None
+    };
+
+    if reply_mode == BotReplyMode::Copilot {
+        let draft = BotPendingDraft {
+            id: format!("draft-{}-{}", now_ms(), thread_id),
+            profile_key: slot.clone(),
+            epoch,
+            thread_id: thread_id.clone(),
+            thread_title: thread_title.clone(),
+            sender_name: sender_name.clone(),
+            trigger_preview: combined_text.chars().take(120).collect(),
+            action: parsed.action.clone(),
+            reply_text: parsed.reply_text.clone(),
+            quote_msg_id: quote_id,
+            emoji: parsed.emoji.clone(),
+            role_name: role.name.clone(),
+            created_ts: now_ms(),
+            used_web_search: !web_hits.is_empty(),
+            used_knowledge: !kb_hits.is_empty(),
+            used_ocr: !ocr_text.is_empty(),
+        };
+        {
+            let mut drafts = mgr.pending_drafts.lock().await;
+            drafts.insert(0, draft.clone());
+            drafts.truncate(40);
+        }
+        let _ = app.emit_to("main", "teza://bot-draft", &draft);
+        mgr.push_activity(
+            &app,
+            &slot,
+            BotActivityEntry {
+                id: format!("act-cop-{}", now_ms()),
+                ts: now_ms(),
+                thread_id,
+                thread_title,
+                sender_name,
+                role_name: role.name,
+                action: parsed.action,
+                status: "pending_approval".into(),
+                preview: parsed.reply_text.chars().take(140).collect(),
+                detail: String::new(),
+                latency_ms,
+            },
+        )
+        .await;
+        return;
+    }
+
+    // Auto mode: natural human-like delay + final safety re-check right before sending.
+    let jitter = if cfg.max_delay_ms > cfg.min_delay_ms {
+        cfg.min_delay_ms + ((now_ms().unsigned_abs()) % (cfg.max_delay_ms - cfg.min_delay_ms))
+    } else {
+        cfg.min_delay_ms
+    };
+    tokio::time::sleep(Duration::from_millis(jitter)).await;
+    let still_ok = {
+        let live_cfg = mgr.config.lock().await;
+        let guard = mgr.guard.lock().await;
+        live_cfg.enabled
+            && !live_cfg.emergency_stopped
+            && !guard.is_human_takeover_active(&thread_id, now_ms())
+    };
+    if !still_ok {
+        return;
+    }
+
+    let send_res = if parsed.action == "react" {
+        let emoji = parsed.emoji.clone().unwrap_or_else(|| "👍".to_string());
+        execute_send_reply(&app, &slot, epoch, &thread_id, "", Some(latest_msg.id.clone()), Some(emoji)).await
+    } else {
+        execute_send_reply(
+            &app,
+            &slot,
+            epoch,
+            &thread_id,
+            &parsed.reply_text,
+            quote_id,
+            parsed.emoji.clone(),
+        )
+        .await
+    };
+
+    let status = if send_res.is_ok() { "sent" } else { "failed" };
+    let detail = send_res.err().unwrap_or_default();
+    mgr.push_activity(
+        &app,
+        &slot,
+        BotActivityEntry {
+            id: format!("act-send-{}", now_ms()),
+            ts: now_ms(),
+            thread_id,
+            thread_title,
+            sender_name,
+            role_name: role.name,
+            action: parsed.action,
+            status: status.into(),
+            preview: parsed.reply_text.chars().take(140).collect(),
+            detail,
+            latency_ms,
+        },
+    )
+    .await;
+}
+
+pub(crate) async fn execute_send_reply(
+    app: &AppHandle,
+    slot: &str,
+    epoch: u64,
+    thread_id: &str,
+    text: &str,
+    target_msg_id: Option<String>,
+    emoji: Option<String>,
+) -> Result<(), String> {
+    let mgr = app.state::<BotManager>();
+    if let (Some(em), Some(mid)) = (emoji.as_deref().filter(|s| !s.is_empty()), target_msg_id.as_deref()) {
+        let _ = parallel::query_profile_internal(
+            app,
+            slot,
+            Query::React {
+                epoch,
+                thread: thread_id.to_string(),
+                msg_id: mid.to_string(),
+                emoji: em.to_string(),
+            },
+        )
+        .await;
+    }
+    if !text.trim().is_empty() {
+        let sent_val = parallel::query_profile_internal(
+            app,
+            slot,
+            Query::Send {
+                epoch,
+                thread: thread_id.to_string(),
+                text: text.trim().to_string(),
+                reply_to: target_msg_id,
+            },
+        )
+        .await?;
+        let sent_id = sent_val.get("id").and_then(Value::as_str);
+        mgr.guard
+            .lock()
+            .await
+            .record_bot_sent(thread_id, sent_id, text, now_ms());
+    } else {
+        mgr.guard
+            .lock()
+            .await
+            .record_bot_sent(thread_id, None, "", now_ms());
+    }
+    let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
+    Ok(())
+}
+
+impl BotManager {
+    pub(crate) async fn push_activity(&self, app: &AppHandle, slot: &str, entry: BotActivityEntry) {
+        let state = app.state::<AppState>();
+        let mut list = self.activity.lock().await;
+        list.insert(0, entry);
+        list.truncate(120);
+        let _ = save_activity(&state.shared_root, slot, &list);
+        let _ = app.emit_to("main", "teza://bot-status", slot);
+    }
+
+    pub(crate) async fn push_handoff(
+        &self,
+        app: &AppHandle,
+        thread_id: &str,
+        thread_title: &str,
+        sender_name: &str,
+        reason: &str,
+        summary: &str,
+    ) {
+        let alert = BotHandoffAlert {
+            id: format!("hoff-{}", now_ms()),
+            thread_id: thread_id.to_string(),
+            thread_title: thread_title.to_string(),
+            sender_name: sender_name.to_string(),
+            reason: reason.to_string(),
+            summary: summary.chars().take(240).collect(),
+            created_ts: now_ms(),
+            resolved: false,
+        };
+        {
+            let mut list = self.handoffs.lock().await;
+            list.insert(0, alert.clone());
+            list.truncate(50);
+        }
+        let _ = app.emit_to("main", "teza://bot-handoff", &alert);
+        let _ = app.emit_to("main", "teza://bot-status", "");
+    }
+}

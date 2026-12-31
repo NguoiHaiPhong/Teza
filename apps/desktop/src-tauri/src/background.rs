@@ -413,6 +413,7 @@ impl Worker {
                     match line.as_str() {
                         DIRTY => {
                             let _ = app.emit_to("main", REFRESH, &slot);
+                            crate::bot::on_profile_dirty_event(&app, &slot);
                         }
                         UP | DOWN => {
                             if status_changed(&online, line == UP) {

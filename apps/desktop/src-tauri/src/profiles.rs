@@ -290,6 +290,9 @@ impl Profiles {
     pub fn is_current(&self, key: &str) -> bool {
         self.current == key
     }
+    pub(crate) fn current_key(&self) -> &str {
+        &self.current
+    }
     pub fn reopening(&self) -> bool {
         self.index
             .lock()

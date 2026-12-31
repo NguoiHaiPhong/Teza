@@ -1,0 +1,450 @@
+import { useEffect, useMemo, useState } from "react";
+import { BookOpen, Check, Database, Download, Loader2, Search, Trash2, User } from "lucide-react";
+import {
+  botIpc,
+  type BotContactProfile,
+  type BotMemoryStore,
+  type BotPrimarySeedCandidate,
+  type BotSeedResult,
+  type BotTopicMemory,
+} from "../../../infrastructure/ipc/bot";
+import { filterContactMemories, filterTopicMemories } from "../domain/botHelpers";
+
+export function BotMemoryTab({
+  onMemoryChanged,
+}: {
+  onMemoryChanged: () => void;
+}) {
+  const [memory, setMemory] = useState<BotMemoryStore>({ contacts: {}, topics: {} });
+  const [search, setSearch] = useState("");
+  const [subView, setSubView] = useState<"contacts" | "topics" | "seed">("contacts");
+  const [candidates, setCandidates] = useState<BotPrimarySeedCandidate[]>([]);
+  const [seedFilter, setSeedFilter] = useState("");
+  const [importDir, setImportDir] = useState(true);
+  const [styleIds, setStyleIds] = useState<Set<string>>(new Set());
+  const [topicIds, setTopicIds] = useState<Set<string>>(new Set());
+  const [seeding, setSeeding] = useState(false);
+  const [seedResult, setSeedResult] = useState<BotSeedResult | null>(null);
+  const [editingContact, setEditingContact] = useState<BotContactProfile | null>(null);
+  const [editingTopic, setEditingTopic] = useState<BotTopicMemory | null>(null);
+
+  const border = "1px solid var(--border-subtle)";
+
+  async function reloadMemory() {
+    if (!botIpc.available()) return;
+    try {
+      setMemory(await botIpc.listMemory());
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadPrimaryCandidates() {
+    if (!botIpc.available()) return;
+    try {
+      setCandidates(await botIpc.listPrimarySeedSources());
+    } catch {
+      setCandidates([]);
+    }
+  }
+
+  useEffect(() => {
+    void reloadMemory();
+  }, []);
+
+  useEffect(() => {
+    if (subView === "seed" && candidates.length === 0) {
+      void loadPrimaryCandidates();
+    }
+  }, [subView, candidates.length]);
+
+  const contacts = useMemo(
+    () => filterContactMemories(Object.values(memory.contacts), search),
+    [memory.contacts, search],
+  );
+  const topics = useMemo(
+    () => filterTopicMemories(Object.values(memory.topics), search),
+    [memory.topics, search],
+  );
+  const filteredCandidates = useMemo(() => {
+    const q = seedFilter.trim().toLowerCase();
+    if (!q) return candidates;
+    return candidates.filter(
+      (c) => c.title.toLowerCase().includes(q) || c.alias.toLowerCase().includes(q),
+    );
+  }, [candidates, seedFilter]);
+
+  async function runSeed() {
+    setSeeding(true);
+    setSeedResult(null);
+    try {
+      const res = await botIpc.seedFromPrimary({
+        importContactDirectory: importDir,
+        styleThreadIds: Array.from(styleIds),
+        topicThreadIds: Array.from(topicIds),
+      });
+      setSeedResult(res);
+      await reloadMemory();
+      onMemoryChanged();
+    } finally {
+      setSeeding(false);
+    }
+  }
+
+  function toggleSet(setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) {
+    setter((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {[
+            { id: "contacts", label: `Hồ sơ phong cách (${Object.keys(memory.contacts).length})`, icon: User },
+            { id: "topics", label: `Trí nhớ chủ đề (${Object.keys(memory.topics).length})`, icon: BookOpen },
+            { id: "seed", label: "Nạp dữ liệu từ nick chính", icon: Download },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = subView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`bot-memory-sub-${item.id}`}
+                onClick={() => setSubView(item.id as "contacts" | "topics" | "seed")}
+                className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition"
+                style={
+                  active
+                    ? { background: "var(--accent)", color: "var(--text-on-accent)" }
+                    : { background: "var(--bg-surface)", color: "var(--text-secondary)", border }
+                }
+              >
+                <Icon size={13} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {subView !== "seed" && (
+          <div className="relative w-64">
+            <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 opacity-60" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.currentTarget.value)}
+              placeholder="Tìm trong trí nhớ Bot..."
+              className="w-full rounded-xl py-1.5 pl-8 pr-3 text-xs outline-none"
+              style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Subview 1: Contact Style Profiles */}
+      {subView === "contacts" && (
+        <div className="space-y-2">
+          {contacts.length === 0 ? (
+            <div className="rounded-2xl p-8 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
+              Chưa có hồ sơ phong cách nào. Bot sẽ tự học dần khi nhắn tin, hoặc bạn bấm tab <strong>Nạp dữ liệu từ nick chính</strong> để cung cấp ngay danh bạ và phong cách giao tiếp!
+            </div>
+          ) : (
+            contacts.slice(0, 80).map((c) => {
+              const isEditing = editingContact?.senderId === c.senderId;
+              return (
+                <div key={c.senderId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
+                  {isEditing ? (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          value={editingContact.alias}
+                          onChange={(e) => setEditingContact({ ...editingContact, alias: e.currentTarget.value })}
+                          placeholder="Tên gợi nhớ..."
+                          className="rounded-lg px-2.5 py-1.5 outline-none"
+                          style={{ background: "var(--bg-input)", border }}
+                        />
+                        <input
+                          value={editingContact.addressingStyle}
+                          onChange={(e) => setEditingContact({ ...editingContact, addressingStyle: e.currentTarget.value })}
+                          placeholder="Xưng hô (VD: Anh / Em)"
+                          className="rounded-lg px-2.5 py-1.5 outline-none"
+                          style={{ background: "var(--bg-input)", border }}
+                        />
+                      </div>
+                      <input
+                        value={editingContact.tone}
+                        onChange={(e) => setEditingContact({ ...editingContact, tone: e.currentTarget.value })}
+                        placeholder="Phong cách giao tiếp..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", border }}
+                      />
+                      <input
+                        value={editingContact.notes}
+                        onChange={(e) => setEditingContact({ ...editingContact, notes: e.currentTarget.value })}
+                        placeholder="Ghi chú thêm..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", border }}
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button type="button" onClick={() => setEditingContact(null)} className="rounded-lg px-3 py-1">Hủy</button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await botIpc.upsertContactMemory(editingContact);
+                            setEditingContact(null);
+                            await reloadMemory();
+                            onMemoryChanged();
+                          }}
+                          className="rounded-lg px-3 py-1 font-semibold"
+                          style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                        >
+                          Lưu
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                            {c.alias || c.displayName || c.senderId}
+                          </span>
+                          {c.addressingStyle && (
+                            <span className="rounded-full px-2 py-0.5 text-[10px]" style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}>
+                              {c.addressingStyle}
+                            </span>
+                          )}
+                          <span className="rounded-full px-2 py-0.5 text-[10px]" style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}>
+                            {c.source === "seeded_primary" ? "Nạp từ nick chính" : c.source === "learned" ? "Bot tự học" : "Thủ công"}
+                          </span>
+                        </div>
+                        {c.tone && <p style={{ color: "var(--text-secondary)" }}>Phong cách: {c.tone}</p>}
+                        {c.notes && <p style={{ color: "var(--text-secondary)" }}>Ghi chú: {c.notes}</p>}
+                      </div>
+                      <div className="flex shrink-0 gap-1">
+                        <button type="button" onClick={() => setEditingContact(c)} className="hover-menu rounded-lg px-2 py-1" style={{ color: "var(--accent)" }}>
+                          Sửa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await botIpc.deleteContactMemory(c.senderId);
+                            await reloadMemory();
+                            onMemoryChanged();
+                          }}
+                          className="hover-menu rounded-lg p-1.5"
+                          style={{ color: "var(--danger-text)" }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Subview 2: Thread-Isolated Topic Memories */}
+      {subView === "topics" && (
+        <div className="space-y-2">
+          {topics.length === 0 ? (
+            <div className="rounded-2xl p-8 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
+              Chưa có trí nhớ chủ đề nào. Mỗi chủ đề được khóa chặt theo từng hội thoại (`threadId`), không bao giờ rò rỉ chéo nhóm.
+            </div>
+          ) : (
+            topics.map((tp) => {
+              const isEditing = editingTopic?.threadId === tp.threadId;
+              return (
+                <div key={tp.threadId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
+                  {isEditing ? (
+                    <div className="space-y-2">
+                      <textarea
+                        rows={3}
+                        value={editingTopic.summary}
+                        onChange={(e) => setEditingTopic({ ...editingTopic, summary: e.currentTarget.value })}
+                        placeholder="Bối cảnh & chủ đề chính..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", border }}
+                      />
+                      <input
+                        value={editingTopic.openItems}
+                        onChange={(e) => setEditingTopic({ ...editingTopic, openItems: e.currentTarget.value })}
+                        placeholder="Các việc đang theo dõi..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", border }}
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button type="button" onClick={() => setEditingTopic(null)} className="rounded-lg px-3 py-1">Hủy</button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await botIpc.upsertTopicMemory(editingTopic);
+                            setEditingTopic(null);
+                            await reloadMemory();
+                            onMemoryChanged();
+                          }}
+                          className="rounded-lg px-3 py-1 font-semibold"
+                          style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                        >
+                          Lưu
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                          {tp.threadTitle || tp.threadId}
+                        </div>
+                        <p className="whitespace-pre-wrap leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                          {tp.summary}
+                        </p>
+                        {tp.openItems && (
+                          <p style={{ color: "var(--accent)" }}>Đang theo dõi: {tp.openItems}</p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 gap-1">
+                        <button type="button" onClick={() => setEditingTopic(tp)} className="hover-menu rounded-lg px-2 py-1" style={{ color: "var(--accent)" }}>
+                          Sửa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await botIpc.deleteTopicMemory(tp.threadId);
+                            await reloadMemory();
+                            onMemoryChanged();
+                          }}
+                          className="hover-menu rounded-lg p-1.5"
+                          style={{ color: "var(--danger-text)" }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Subview 3: Selective Seeding from Primary Account */}
+      {subView === "seed" && (
+        <div className="rounded-2xl p-4 space-y-4 text-xs" style={{ background: "var(--bg-surface)", border }}>
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+              <Database size={15} style={{ color: "var(--accent)" }} />
+              Cung cấp dữ liệu chọn lọc từ tài khoản chính cho tài khoản Bot
+            </h3>
+            <p className="mt-1 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              Chỉ nạp những mục bạn chủ động chọn dưới đây vào kho trí nhớ riêng của Bot. Dữ liệu chủ đề nhóm luôn được khóa đúng mã nhóm, không bao giờ trộn lẫn sang người khác.
+            </p>
+          </div>
+
+          <label className="flex items-center gap-2.5 rounded-xl p-3" style={{ background: "var(--bg-sidebar)", border }}>
+            <input
+              type="checkbox"
+              data-testid="bot-seed-directory-chk"
+              checked={importDir}
+              onChange={(e) => setImportDir(e.currentTarget.checked)}
+            />
+            <div>
+              <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                Nạp danh bạ & tên gợi nhớ (chỉ tên + biệt danh, không đọc nội dung tin nhắn riêng)
+              </div>
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                Giúp Bot nhận diện ngay mọi người quen từ tài khoản chính ngay khi mới kích hoạt.
+              </div>
+            </div>
+          </label>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                Chọn hội thoại để học phong cách giao tiếp ({styleIds.size}) hoặc nạp bối cảnh chủ đề ({topicIds.size})
+              </span>
+              <input
+                type="search"
+                value={seedFilter}
+                onChange={(e) => setSeedFilter(e.currentTarget.value)}
+                placeholder="Lọc tên người / nhóm..."
+                className="w-56 rounded-xl px-3 py-1.5 outline-none"
+                style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+              />
+            </div>
+
+            <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+              {filteredCandidates.slice(0, 80).map((c) => (
+                <div
+                  key={c.threadId}
+                  className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"
+                  style={{ background: "var(--bg-sidebar)", border }}
+                >
+                  <div className="min-w-0 flex-1 truncate">
+                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                      {c.alias || c.title}
+                    </span>
+                    <span className="ml-1.5 text-[10px] opacity-65">
+                      ({c.kind === "group" ? "Nhóm" : "Cá nhân"})
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3 text-[11px]">
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={styleIds.has(c.threadId)}
+                        onChange={() => toggleSet(setStyleIds, c.threadId)}
+                      />
+                      <span>Học phong cách</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={topicIds.has(c.threadId)}
+                        onChange={() => toggleSet(setTopicIds, c.threadId)}
+                      />
+                      <span>Nạp chủ đề</span>
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {seedResult ? (
+              <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "#22c55e" }}>
+                <Check size={14} />
+                Đã nạp: {seedResult.contactsImported} liên hệ · {seedResult.stylesLearned} phong cách · {seedResult.topicsSeeded} chủ đề!
+              </span>
+            ) : (
+              <span style={{ color: "var(--text-secondary)" }}>
+                Mọi mục sau khi nạp đều có thể xem, sửa hoặc xóa bất kỳ lúc nào.
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="bot-seed-run-btn"
+              disabled={seeding || (!importDir && styleIds.size === 0 && topicIds.size === 0)}
+              onClick={() => void runSeed()}
+              className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 font-semibold transition disabled:opacity-45"
+              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+            >
+              {seeding ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+              <span>Nạp sang Bot ngay</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

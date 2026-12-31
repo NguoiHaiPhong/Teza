@@ -1,6 +1,7 @@
 mod adb_sync;
 mod autostart;
 mod background;
+mod bot;
 mod call;
 mod call_captions;
 mod call_recordings;
@@ -320,6 +321,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
         .manage(background::Workers::default())
+        .manage(bot::BotManager::new(&base.root))
         .manage(profiles)
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
@@ -333,6 +335,23 @@ pub fn run() {
             profiles::profiles_reorder,
             ui_prefs::profiles_ui_prefs_get,
             ui_prefs::profiles_ui_prefs_set,
+            bot::commands::bot_get_status,
+            bot::commands::bot_save_config,
+            bot::commands::bot_emergency_stop,
+            bot::commands::bot_list_threads_for_profile,
+            bot::commands::bot_approve_draft,
+            bot::commands::bot_dismiss_draft,
+            bot::commands::bot_resolve_handoff,
+            bot::commands::bot_clear_human_takeover,
+            bot::commands::bot_list_memory,
+            bot::commands::bot_upsert_contact_memory,
+            bot::commands::bot_delete_contact_memory,
+            bot::commands::bot_upsert_topic_memory,
+            bot::commands::bot_delete_topic_memory,
+            bot::commands::bot_list_primary_seed_sources,
+            bot::commands::bot_seed_from_primary,
+            bot::commands::bot_pick_knowledge_dir,
+            bot::commands::bot_test_simulate,
             profiles::profiles_activate,
             profiles::profiles_forget,
             commands::chat::app_bootstrap_snapshot,
@@ -794,6 +813,14 @@ pub fn run() {
                 return Ok(());
             }
             app.state::<background::Workers>().start(app.handle(), &app.state::<profiles::Profiles>());
+            {
+                use tauri::Listener;
+                let app_bot = app.handle().clone();
+                let current_slot = app.state::<profiles::Profiles>().current_key().to_string();
+                app.listen("core://message-new", move |_| {
+                    bot::on_profile_dirty_event(&app_bot, &current_slot);
+                });
+            }
             if let Some(main_win) = app.get_window("main") {
                 if start_hidden_in_tray {
                     let _ = main_win.hide();

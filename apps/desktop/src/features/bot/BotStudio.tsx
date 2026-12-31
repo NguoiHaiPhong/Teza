@@ -1,0 +1,255 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  Bot,
+  Brain,
+  ClipboardList,
+  Loader2,
+  ShieldAlert,
+  Sliders,
+  Sparkles,
+} from "lucide-react";
+import {
+  botIpc,
+  type BotConfig,
+  type BotStatusSnapshot,
+} from "../../infrastructure/ipc/bot";
+import type { ProfileRow } from "../../infrastructure/ipc/profiles";
+import { BotMemoryTab } from "./components/BotMemoryTab";
+import { BotOverviewTab } from "./components/BotOverviewTab";
+import { BotQueueTab } from "./components/BotQueueTab";
+import { BotRolesTab } from "./components/BotRolesTab";
+
+type BotTabId = "overview" | "roles" | "memory" | "queue";
+
+export function BotStudio({
+  profiles,
+  initialProfileKey,
+  onBack,
+}: {
+  profiles: ProfileRow[];
+  initialProfileKey?: string;
+  onBack: () => void;
+}) {
+  const [status, setStatus] = useState<BotStatusSnapshot | null>(null);
+  const [activeTab, setActiveTab] = useState<BotTabId>("overview");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const reload = useCallback(async () => {
+    if (!botIpc.available()) return;
+    try {
+      const snap = await botIpc.getStatus();
+      // Pre-select the requested profile when opening from a specific AccountCard if no bot profile set yet.
+      if (initialProfileKey && !snap.config.profileKey) {
+        const row = profiles.find((p) => p.key === initialProfileKey);
+        const saved = await botIpc.saveConfig({
+          ...snap.config,
+          profileKey: initialProfileKey,
+          botName: row?.name || snap.config.botName,
+        });
+        setStatus({ ...snap, config: saved });
+      } else {
+        setStatus(snap);
+      }
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [initialProfileKey, profiles]);
+
+  useEffect(() => {
+    void reload();
+    if (!botIpc.available()) return;
+    let alive = true;
+    const unsubs: Array<() => void> = [];
+    void Promise.all([
+      botIpc.onStatus(() => { if (alive) void reload(); }),
+      botIpc.onDraft(() => { if (alive) void reload(); }),
+      botIpc.onHandoff(() => { if (alive) void reload(); }),
+    ]).then((fns) => {
+      if (!alive) fns.forEach((f) => f());
+      else unsubs.push(...fns);
+    });
+    return () => {
+      alive = false;
+      unsubs.forEach((f) => f());
+    };
+  }, [reload]);
+
+  async function handleSaveConfig(next: BotConfig) {
+    setSaving(true);
+    setError("");
+    try {
+      const saved = await botIpc.saveConfig(next);
+      setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleEmergency(stopped: boolean) {
+    setSaving(true);
+    try {
+      const saved = await botIpc.emergencyStop(stopped);
+      setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const border = "1px solid var(--border-subtle)";
+  const openHandoffs = status?.handoffs.filter((h) => !h.resolved).length ?? 0;
+  const queueBadge = (status?.pendingDrafts.length ?? 0) + openHandoffs;
+
+  return (
+    <div
+      data-testid="bot-studio-panel"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
+    >
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="mx-auto max-w-6xl space-y-5">
+          {/* Header */}
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <Bot size={20} style={{ color: "var(--accent)" }} />
+                <h1 className="text-lg font-bold tracking-tight">Trợ lý Bot Đa năng (agy)</h1>
+                {status?.config.enabled && !status.config.emergencyStopped && (
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-400">
+                    Đang trực tuyến
+                  </span>
+                )}
+                {status?.config.emergencyStopped && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2.5 py-0.5 text-xs font-semibold text-red-400">
+                    <ShieldAlert size={12} /> Đã dừng khẩn cấp
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                Gán 1 tài khoản phụ làm Bot đa vai trò: CSKH, bán hàng, tra cứu Internet, trợ lý kỹ thuật & tán gẫu có trí nhớ tách phạm vi.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              data-testid="bot-studio-back"
+              onClick={onBack}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium"
+              style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
+            >
+              <ArrowLeft size={14} /> Quay lại Quản lý tài khoản
+            </button>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded-xl px-4 py-2.5 text-xs"
+              style={{
+                background: "var(--danger-bg)",
+                color: "var(--danger-text)",
+                border: "1px solid rgba(239,68,68,0.3)",
+              }}
+            >
+              {error}
+            </div>
+          )}
+
+          {/* Tabs */}
+          <div className="flex flex-wrap gap-1.5 border-b pb-3 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
+            {[
+              { id: "overview", label: "Tổng quan & Thử nghiệm", icon: Sliders, badge: 0 },
+              { id: "roles", label: "Vai trò & Gán nhóm", icon: Sparkles, badge: status?.config.roles.length ?? 0 },
+              {
+                id: "memory",
+                label: "Trí nhớ & Nạp từ nick chính",
+                icon: Brain,
+                badge: (status?.memoryStats.contactCount ?? 0) + (status?.memoryStats.topicCount ?? 0),
+              },
+              { id: "queue", label: "Chờ duyệt & Nhật ký", icon: ClipboardList, badge: queueBadge },
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`bot-tab-${tab.id}`}
+                  onClick={() => setActiveTab(tab.id as BotTabId)}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold transition"
+                  style={
+                    active
+                      ? { background: "var(--accent)", color: "var(--text-on-accent)" }
+                      : { background: "var(--bg-surface)", color: "var(--text-secondary)", border }
+                  }
+                >
+                  <Icon size={14} />
+                  <span>{tab.label}</span>
+                  {tab.badge > 0 && (
+                    <span
+                      className="rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums"
+                      style={{
+                        background: active ? "rgba(0,0,0,0.22)" : "var(--accent-soft)",
+                        color: active ? "#ffffff" : "var(--control-active-text)",
+                      }}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {!status ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs" style={{ color: "var(--text-secondary)" }}>
+              <Loader2 size={16} className="animate-spin" style={{ color: "var(--accent)" }} />
+              <span>Đang tải cấu hình Trợ lý Bot...</span>
+            </div>
+          ) : activeTab === "overview" ? (
+            <BotOverviewTab
+              config={status.config}
+              status={status}
+              profiles={profiles}
+              saving={saving}
+              onSaveConfig={handleSaveConfig}
+              onToggleEmergency={handleEmergency}
+              onClearTakeover={async (tid) => {
+                await botIpc.clearHumanTakeover(tid);
+                await reload();
+              }}
+            />
+          ) : activeTab === "roles" ? (
+            <BotRolesTab config={status.config} saving={saving} onSaveConfig={handleSaveConfig} />
+          ) : activeTab === "memory" ? (
+            <BotMemoryTab onMemoryChanged={() => void reload()} />
+          ) : (
+            <BotQueueTab
+              drafts={status.pendingDrafts}
+              handoffs={status.handoffs}
+              activity={status.recentActivity}
+              onApproveDraft={async (id, text) => {
+                await botIpc.approveDraft(id, text);
+                await reload();
+              }}
+              onDismissDraft={async (id) => {
+                await botIpc.dismissDraft(id);
+                await reload();
+              }}
+              onResolveHandoff={async (id) => {
+                await botIpc.resolveHandoff(id);
+                await reload();
+              }}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
