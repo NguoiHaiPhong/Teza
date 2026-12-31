@@ -129,6 +129,8 @@ impl Default for BotThreadRule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotConfig {
+    /// Empty means use the Bot owner's service. No provider secrets in this file.
+    pub ai_source_key: String,
     pub web_search_enabled: bool,
     pub enabled: bool,
     pub emergency_stopped: bool,
@@ -172,6 +174,7 @@ impl Default for BotConfig {
         Self {
             enabled: false,
             emergency_stopped: false,
+            ai_source_key: String::new(),
             web_search_enabled: false,
             profile_key: String::new(),
             bot_name: String::new(),
@@ -255,7 +258,7 @@ pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
     ]
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotContactProfile {
     pub sender_id: String,
@@ -270,7 +273,7 @@ pub(crate) struct BotContactProfile {
     pub updated_ts: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotTopicMemory {
     pub thread_id: String,
@@ -283,7 +286,7 @@ pub(crate) struct BotTopicMemory {
     pub updated_ts: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotMemoryStore {
     pub contacts: HashMap<String, BotContactProfile>,
@@ -360,6 +363,7 @@ pub(crate) struct BotMemoryStats {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BotStatusSnapshot {
+    pub restore_error: Option<String>,
     pub config: BotConfig,
     pub active_debounce_count: usize,
     pub in_flight_count: usize,

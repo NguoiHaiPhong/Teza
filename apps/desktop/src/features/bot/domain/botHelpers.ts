@@ -124,3 +124,13 @@ export function matchedMemory(
     topics: topics.filter(id => any.has(id)).length,
   };
 }
+
+type BotAiSelection = { profileKey: string; aiSourceKey?: string };
+
+export function botAiOwner(selection: BotAiSelection) {
+  return selection.aiSourceKey || selection.profileKey;
+}
+
+export function sameBotService(selection: BotAiSelection, service: { profileKey: string; sourceKey: string }) {
+  return !!selection.profileKey && selection.profileKey === service.profileKey && botAiOwner(selection) === service.sourceKey;
+}
