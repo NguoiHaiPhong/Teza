@@ -10,7 +10,7 @@ use super::memory::{list_primary_seed_candidates, now_ms, seed_from_primary};
 use super::prompt::run_simulation;
 use super::runner::execute_send_reply;
 use super::storage::{
-    load_activity, load_memory, sanitize_contact, sanitize_topic, save_config, save_memory,
+    sanitize_contact, sanitize_topic, save_memory,
 };
 use super::types::{
     BotConfig, BotContactProfile, BotMemoryStats, BotMemoryStore, BotPrimarySeedCandidate,
@@ -33,6 +33,7 @@ pub(crate) async fn bot_get_status(
     mgr: State<'_, BotManager>,
 ) -> Result<BotStatusSnapshot, String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     let cfg = mgr.config.lock().await.clone();
     let mem = mgr.memory.lock().await;
     let memory_stats = BotMemoryStats {
@@ -61,18 +62,7 @@ pub(crate) async fn bot_save_config(
     config: BotConfig,
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
-    let prev_key = mgr.config.lock().await.profile_key.clone();
-    let saved = save_config(&state.shared_root, &config)?;
-    *mgr.config.lock().await = saved.clone();
-    if saved.profile_key != prev_key {
-        *mgr.memory.lock().await = load_memory(&state.shared_root, &saved.profile_key);
-        *mgr.activity.lock().await = load_activity(&state.shared_root, &saved.profile_key);
-        mgr.seen_thread_ts.lock().await.clear();
-        mgr.last_handled_msg_id.lock().await.clear();
-    }
-    if !saved.enabled || saved.emergency_stopped {
-        mgr.cancel_all_in_flight().await;
-    }
+    let saved = mgr.replace_config(&state.shared_root, config, false).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }
@@ -85,13 +75,8 @@ pub(crate) async fn bot_emergency_stop(
     stopped: bool,
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
-    let mut next = mgr.config.lock().await.clone();
-    next.emergency_stopped = stopped;
-    let saved = save_config(&state.shared_root, &next)?;
-    *mgr.config.lock().await = saved.clone();
-    if stopped {
-        mgr.cancel_all_in_flight().await;
-    }
+    let next = BotConfig { emergency_stopped: stopped, ..Default::default() };
+    let saved = mgr.replace_config(&state.shared_root, next, true).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }
@@ -144,17 +129,25 @@ pub(crate) async fn bot_approve_draft(
     edited_text: Option<String>,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let lease = mgr.generation.read().await;
+    let ticket = *lease;
+    let cfg = mgr.config.lock().await.clone();
     let draft = {
         let mut drafts = mgr.pending_drafts.lock().await;
         let pos = drafts
             .iter()
             .position(|d| d.id == draft_id)
             .ok_or("Bản nháp không còn tồn tại.")?;
+        if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != drafts[pos].profile_key {
+            return Err("Bot đã dừng hoặc đã chuyển tài khoản.".into());
+        }
         drafts.remove(pos)
     };
+    drop(lease);
     let final_text = edited_text.unwrap_or(draft.reply_text);
     execute_send_reply(
         window.app_handle(),
+        ticket,
         &draft.profile_key,
         draft.epoch,
         &draft.thread_id,
@@ -175,6 +168,7 @@ pub(crate) async fn bot_dismiss_draft(
     draft_id: String,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     mgr.pending_drafts.lock().await.retain(|d| d.id != draft_id);
     let _ = window.app_handle().emit_to("main", "teza://bot-status", "");
     Ok(())
@@ -188,6 +182,7 @@ pub(crate) async fn bot_resolve_handoff(
     handoff_id: String,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     let mut list = mgr.handoffs.lock().await;
     if let Some(item) = list.iter_mut().find(|h| h.id == handoff_id) {
         item.resolved = true;
@@ -205,6 +200,7 @@ pub(crate) async fn bot_clear_human_takeover(
     thread_id: String,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     mgr.guard.lock().await.clear_human_takeover(&thread_id);
     let _ = window.app_handle().emit_to("main", "teza://bot-status", "");
     Ok(())
@@ -217,6 +213,7 @@ pub(crate) async fn bot_list_memory(
     mgr: State<'_, BotManager>,
 ) -> Result<BotMemoryStore, String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     Ok(mgr.memory.lock().await.clone())
 }
 
@@ -228,6 +225,7 @@ pub(crate) async fn bot_upsert_contact_memory(
     mut profile: BotContactProfile,
 ) -> Result<BotContactProfile, String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     profile.updated_ts = now_ms();
     let clean = sanitize_contact(profile);
     if clean.sender_id.is_empty() {
@@ -249,6 +247,7 @@ pub(crate) async fn bot_delete_contact_memory(
     sender_id: String,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
     let mut mem = mgr.memory.lock().await;
     mem.contacts.remove(sender_id.trim());
@@ -265,6 +264,7 @@ pub(crate) async fn bot_upsert_topic_memory(
     mut topic: BotTopicMemory,
 ) -> Result<BotTopicMemory, String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     topic.updated_ts = now_ms();
     let clean = sanitize_topic(topic);
     if clean.thread_id.is_empty() {
@@ -286,6 +286,7 @@ pub(crate) async fn bot_delete_topic_memory(
     thread_id: String,
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
     let mut mem = mgr.memory.lock().await;
     mem.topics.remove(thread_id.trim());
@@ -311,6 +312,7 @@ pub(crate) async fn bot_seed_from_primary(
     request: BotSeedFromPrimaryRequest,
 ) -> Result<BotSeedResult, String> {
     require_main_unlocked(&window, &state)?;
+    let _lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
     let mut mem = mgr.memory.lock().await;
     let res = seed_from_primary(&state, &mut mem, &request).await?;

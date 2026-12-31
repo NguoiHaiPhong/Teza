@@ -23,6 +23,9 @@ use storage::{load_activity, load_config, load_memory};
 use types::{BotActivityEntry, BotConfig, BotHandoffAlert, BotMemoryStore, BotPendingDraft};
 
 pub(crate) struct BotManager {
+    // Readers may update the current account, but must release this guard before
+    // waiting on AI/network I/O. Every delayed continuation revalidates its ticket.
+    pub(crate) generation: tokio::sync::RwLock<u64>,
     pub(crate) config: Mutex<BotConfig>,
     pub(crate) memory: Mutex<BotMemoryStore>,
     pub(crate) guard: Mutex<GuardState>,
@@ -41,6 +44,7 @@ impl BotManager {
         let mem = load_memory(shared_root, &cfg.profile_key);
         let act = load_activity(shared_root, &cfg.profile_key);
         Self {
+            generation: Default::default(),
             config: Mutex::new(cfg),
             memory: Mutex::new(mem),
             guard: Mutex::new(GuardState::default()),
@@ -52,6 +56,58 @@ impl BotManager {
             debounce_seq: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) async fn permit(&self, ticket: u64, slot: &str) -> Option<tokio::sync::RwLockReadGuard<'_, u64>> {
+        let generation = self.generation.read().await;
+        let cfg = self.config.lock().await;
+        (*generation == ticket && cfg.enabled && !cfg.emergency_stopped
+            && !slot.is_empty() && cfg.profile_key == slot).then_some(generation)
+    }
+
+    pub(crate) async fn replace_config(&self, root: &Path, mut next: BotConfig, emergency: bool) -> Result<BotConfig, String> {
+        let mut generation = self.generation.write().await;
+        let mut cfg = self.config.lock().await;
+        if emergency {
+            let stop = next.emergency_stopped;
+            next = cfg.clone();
+            next.emergency_stopped = stop;
+        } else {
+            // A delayed form save must never undo an emergency stop.
+            next.emergency_stopped = cfg.emergency_stopped;
+        }
+        next = storage::sanitize_config(next);
+        let switched = cfg.profile_key != next.profile_key;
+        if switched {
+            next.enabled = false;
+            next.thread_rules.clear();
+            next.blacklist_sender_ids.clear();
+            next.blacklist_thread_ids.clear();
+        }
+        if next.profile_key.is_empty() {
+            next.enabled = false;
+        }
+        // Stop in memory even if persisting the change fails.
+        let result = storage::save_config(root, &next);
+        if result.is_err() && next.enabled && !next.emergency_stopped {
+            return result;
+        }
+        *generation += 1;
+        self.cancel_all_in_flight().await;
+        if next.emergency_stopped { cfg.emergency_stopped = true; }
+        if !next.enabled { cfg.enabled = false; }
+        let saved = result?;
+        if switched {
+            *self.memory.lock().await = load_memory(root, &saved.profile_key);
+            *self.activity.lock().await = load_activity(root, &saved.profile_key);
+            *self.guard.lock().await = GuardState::default();
+            self.handoffs.lock().await.clear();
+            self.pending_drafts.lock().await.clear();
+        }
+        self.seen_thread_ts.lock().await.clear();
+        self.last_handled_msg_id.lock().await.clear();
+        *cfg = saved.clone();
+        Ok(saved)
     }
 
     pub(crate) fn notify_profile_dirty(&self, app: &AppHandle, slot: &str) {
@@ -80,5 +136,38 @@ impl BotManager {
 pub(crate) fn on_profile_dirty_event(app: &AppHandle, slot: &str) {
     if let Some(mgr) = app.try_state::<BotManager>() {
         mgr.notify_profile_dirty(app, slot);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn switching_and_stopping_retire_outstanding_tickets() {
+        let dir = std::env::temp_dir().join(format!("bot-session-{}", std::process::id()));
+        let manager = BotManager::new(&dir);
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let mut cfg = BotConfig { profile_key: "A".into(), enabled: true, ..Default::default() };
+            *manager.config.lock().await = cfg.clone();
+            assert!(manager.permit(0, "A").await.is_some());
+            manager.guard.lock().await.mark_human_takeover("shared", 2, 0);
+            manager.seen_thread_ts.lock().await.insert("shared".into(), 12);
+            cfg.profile_key = "B".into();
+            let saved = manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
+            assert!(!saved.enabled);
+            assert!(manager.permit(0, "A").await.is_none());
+            assert!(manager.guard.lock().await.paused_threads(1).is_empty());
+            assert!(manager.seen_thread_ts.lock().await.is_empty());
+            manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
+            let ticket = *manager.generation.read().await;
+            assert!(manager.permit(ticket, "B").await.is_some());
+            assert!(manager.permit(ticket, "A").await.is_none());
+            let stop = BotConfig { emergency_stopped: true, ..Default::default() };
+            manager.replace_config(&dir, stop, true).await.unwrap();
+            assert!(manager.permit(ticket, "B").await.is_none());
+            assert!(manager.replace_config(&dir, cfg, false).await.unwrap().emergency_stopped);
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

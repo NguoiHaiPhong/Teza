@@ -27,11 +27,8 @@ use super::BotManager;
 /// for any threads with new unread incoming messages.
 pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
     let mgr = app.state::<BotManager>();
-    let cfg = mgr.config.lock().await.clone();
-    if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != slot {
-        return;
-    }
-
+    let ticket = *mgr.generation.read().await;
+    if mgr.permit(ticket, &slot).await.is_none() { return; }
     let Ok(list_val) = parallel::query_profile_internal(&app, &slot, Query::List).await else {
         return;
     };
@@ -41,6 +38,7 @@ pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
     };
 
     // On first poll after enabling, baseline existing timestamps so historical threads don't fire.
+    let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
     let mut baseline = mgr.seen_thread_ts.lock().await;
     if baseline.is_empty() {
         for r in rows {
@@ -71,13 +69,14 @@ pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
     drop(baseline);
 
     for (tid, title, kind, _) in changed.into_iter().take(6) {
-        schedule_thread_debounce(app.clone(), slot.clone(), epoch, tid, title, kind).await;
+        schedule_thread_debounce(app.clone(), slot.clone(), ticket, epoch, tid, title, kind).await;
     }
 }
 
 async fn schedule_thread_debounce(
     app: AppHandle,
     slot: String,
+    ticket: u64,
     epoch: u64,
     thread_id: String,
     thread_title: String,
@@ -97,6 +96,7 @@ async fn schedule_thread_debounce(
         tokio::time::sleep(Duration::from_secs(debounce_secs)).await;
         let mgr = app_run.state::<BotManager>();
         let still_latest = {
+            let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
             let mut timers = mgr.debounce_seq.lock().await;
             if timers.get(&thread_id).copied() == Some(seq) {
                 timers.remove(&thread_id);
@@ -108,7 +108,7 @@ async fn schedule_thread_debounce(
         if !still_latest {
             return;
         }
-        process_thread_turn(app_run, slot, epoch, thread_id, thread_title, kind).await;
+        process_thread_turn(app_run, slot, ticket, epoch, thread_id, thread_title, kind).await;
     });
 }
 
@@ -131,6 +131,7 @@ struct ParallelPageMsg {
 async fn process_thread_turn(
     app: AppHandle,
     slot: String,
+    ticket: u64,
     epoch: u64,
     thread_id: String,
     thread_title: String,
@@ -139,10 +140,9 @@ async fn process_thread_turn(
     let started = Instant::now();
     let mgr = app.state::<BotManager>();
     let state = app.state::<AppState>();
+    let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     let cfg = mgr.config.lock().await.clone();
-    if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != slot {
-        return;
-    }
+    drop(lease);
 
     let Ok(page_val) = parallel::query_profile_internal(
         &app,
@@ -167,6 +167,7 @@ async fn process_thread_turn(
         return;
     }
 
+    let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     let now = now_ms();
     // Human Takeover check: if the latest message is outgoing and NOT sent by the bot, pause this thread.
     if let Some(last) = msgs.last() {
@@ -303,9 +304,11 @@ async fn process_thread_turn(
         mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
             .await;
         let holding = "Mình đã tiếp nhận và báo ngay cho người phụ trách vào hỗ trợ bạn trực tiếp nhé!";
+        drop(lease);
         if reply_mode == BotReplyMode::Auto {
             let _ = execute_send_reply(
                 &app,
+                ticket,
                 &slot,
                 epoch,
                 &thread_id,
@@ -326,6 +329,7 @@ async fn process_thread_turn(
         .insert(turn_id.clone(), cancel.clone());
     let _ = app.emit_to("main", "teza://bot-status", &slot);
 
+    drop(lease);
     // Phase 3: Optional Image OCR on newest image message
     let mut ocr_text = String::new();
     if role.allow_image_ocr {
@@ -359,6 +363,7 @@ async fn process_thread_turn(
     } else {
         format!("{combined_text} {ocr_text}")
     };
+    if mgr.permit(ticket, &slot).await.is_none() { return; }
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &lookup_query, 4);
     let web_hits = if role.allow_web_search
         && (role.kind == BotRoleKind::WebLookup || needs_web_search(&lookup_query))
@@ -369,6 +374,7 @@ async fn process_thread_turn(
     };
 
     let memory_ctx = {
+        let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
         let mem = mgr.memory.lock().await;
         let sender_ids: Vec<String> = msgs
             .iter()
@@ -456,6 +462,7 @@ async fn process_thread_turn(
     )
     .await;
 
+    let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
     let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -589,6 +596,7 @@ async fn process_thread_turn(
         return;
     }
 
+    drop(lease);
     // Auto mode: natural human-like delay + final safety re-check right before sending.
     let jitter = if cfg.max_delay_ms > cfg.min_delay_ms {
         cfg.min_delay_ms + ((now_ms().unsigned_abs()) % (cfg.max_delay_ms - cfg.min_delay_ms))
@@ -597,6 +605,7 @@ async fn process_thread_turn(
     };
     tokio::time::sleep(Duration::from_millis(jitter)).await;
     let still_ok = {
+        let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
         let live_cfg = mgr.config.lock().await;
         let guard = mgr.guard.lock().await;
         live_cfg.enabled
@@ -609,10 +618,11 @@ async fn process_thread_turn(
 
     let send_res = if parsed.action == "react" {
         let emoji = parsed.emoji.clone().unwrap_or_else(|| "👍".to_string());
-        execute_send_reply(&app, &slot, epoch, &thread_id, "", Some(latest_msg.id.clone()), Some(emoji)).await
+        execute_send_reply(&app, ticket, &slot, epoch, &thread_id, "", Some(latest_msg.id.clone()), Some(emoji)).await
     } else {
         execute_send_reply(
             &app,
+            ticket,
             &slot,
             epoch,
             &thread_id,
@@ -623,6 +633,7 @@ async fn process_thread_turn(
         .await
     };
 
+    let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
     let status = if send_res.is_ok() { "sent" } else { "failed" };
     let detail = send_res.err().unwrap_or_default();
     mgr.push_activity(
@@ -645,8 +656,10 @@ async fn process_thread_turn(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
+    ticket: u64,
     slot: &str,
     epoch: u64,
     thread_id: &str,
@@ -655,6 +668,8 @@ pub(crate) async fn execute_send_reply(
     emoji: Option<String>,
 ) -> Result<(), String> {
     let mgr = app.state::<BotManager>();
+    let stopped = "Bot đã dừng hoặc cấu hình đã thay đổi.";
+    if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
     if let (Some(em), Some(mid)) = (emoji.as_deref().filter(|s| !s.is_empty()), target_msg_id.as_deref()) {
         let _ = parallel::query_profile_internal(
             app,
@@ -669,6 +684,7 @@ pub(crate) async fn execute_send_reply(
         .await;
     }
     if !text.trim().is_empty() {
+        if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
         let sent_val = parallel::query_profile_internal(
             app,
             slot,
@@ -680,12 +696,14 @@ pub(crate) async fn execute_send_reply(
             },
         )
         .await?;
+        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
         let sent_id = sent_val.get("id").and_then(Value::as_str);
         mgr.guard
             .lock()
             .await
             .record_bot_sent(thread_id, sent_id, text, now_ms());
     } else {
+        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
         mgr.guard
             .lock()
             .await
