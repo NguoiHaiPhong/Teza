@@ -97,6 +97,14 @@ export function formatMinutesLeft(untilTs: number, nowMs: number): number {
   return Math.max(1, Math.ceil((untilTs - nowMs) / 60_000));
 }
 
+// Blurring an input starts a save before the click reaches the emergency button.
+// Only resuming must wait for the save. Stopping always supersedes it.
+export function botEmergencyAction(stopped: boolean, saving: boolean, checkingAi: boolean) {
+  if (checkingAi) return "cancel";
+  if (!stopped) return "stop";
+  return saving ? null : "resume";
+}
+
 export function botCanApprove(
   status: { enabled: boolean; emergencyStopped: boolean; profileKey: string } | undefined,
   owner: { key: string; active: boolean; connected: boolean; signedIn: boolean } | undefined,

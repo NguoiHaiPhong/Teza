@@ -16,7 +16,7 @@ import {
   type BotStatusSnapshot,
 } from "../../../infrastructure/ipc/bot";
 import type { ProfileRow } from "../../../infrastructure/ipc/profiles";
-import { botActionMeta, formatMinutesLeft } from "../domain/botHelpers";
+import { botActionMeta, botEmergencyAction, formatMinutesLeft } from "../domain/botHelpers";
 
 export function BotOverviewTab({
   config,
@@ -73,6 +73,7 @@ export function BotOverviewTab({
   const selectedProfile = profiles.find((p) => p.key === config.profileKey);
   const primaryProfile = profiles.find((p) => p.active);
   const locked = saving || checkingAi;
+  const emergencyAction = botEmergencyAction(config.emergencyStopped, saving, checkingAi);
 
   function commitTextField(
     field: "botName" | "fastModel" | "smartModel",
@@ -195,8 +196,8 @@ export function BotOverviewTab({
             <button
               type="button"
               data-testid="bot-emergency-stop"
-              disabled={saving && !checkingAi}
-              onClick={() => void onToggleEmergency(checkingAi || !config.emergencyStopped)}
+              disabled={emergencyAction === null}
+              onClick={() => void onToggleEmergency(emergencyAction !== "resume")}
               className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-45"
               style={
                 config.emergencyStopped
@@ -210,7 +211,7 @@ export function BotOverviewTab({
             >
               <ShieldAlert size={14} />
               <span>
-                {checkingAi
+                {emergencyAction === "cancel"
                   ? "Hủy kiểm tra và dừng"
                   : config.emergencyStopped
                     ? "Đang dừng khẩn cấp · Tiếp tục"
