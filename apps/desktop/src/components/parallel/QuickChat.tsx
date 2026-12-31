@@ -178,7 +178,7 @@ export function QuickChat({
     setPaging(true);
     try {
       const data = await readOlderMessages(
-        first, target, before => parallelIpc.page(route, before, true),
+        first, target, before => parallelIpc.page(route, before, Boolean(target)),
         () => token === olderReq.current && aliveRef.current,
       );
       if (!data || token !== olderReq.current || !aliveRef.current) return;
