@@ -38,20 +38,13 @@ impl GuardState {
         Ok(())
     }
 
-    /// A burst shares one turn interval, but every actual send consumes one
-    /// message in both hourly windows. Other threads may send during a pause.
-    pub fn reserve_bubble(
-        &mut self,
-        cfg: &BotConfig,
-        thread_id: &str,
-        now_ms: i64,
-    ) -> Result<(), &'static str> {
+    // A turn has already reserved its hourly slot. Later bubbles only move
+    // the cooldown boundary, and must still respect a manual takeover.
+    pub fn continue_delivery(&mut self, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
         if self.is_human_takeover_active(thread_id, now_ms) {
             return Err("human_takeover");
         }
-        self.prune_old(now_ms);
-        self.remaining_messages(cfg, thread_id)?;
-        self.record_reservation(thread_id, now_ms);
+        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
         Ok(())
     }
 
@@ -131,15 +124,6 @@ impl GuardState {
                 return Err("min_interval");
             }
         }
-        self.remaining_messages(cfg, thread_id).map(|_| ())
-    }
-
-    /// Call under the guard lock immediately after pruning or reserving.
-    pub fn remaining_messages(
-        &self,
-        cfg: &BotConfig,
-        thread_id: &str,
-    ) -> Result<usize, &'static str> {
         if self.global_reply_ts.len() >= cfg.max_replies_per_hour_global as usize {
             return Err("global_hourly_cap");
         }
@@ -151,10 +135,7 @@ impl GuardState {
         if thread_count >= cfg.max_replies_per_hour_per_thread as usize {
             return Err("thread_hourly_cap");
         }
-        Ok(
-            (cfg.max_replies_per_hour_global as usize - self.global_reply_ts.len())
-                .min(cfg.max_replies_per_hour_per_thread as usize - thread_count),
-        )
+        Ok(())
     }
 
     pub fn is_suspected_bot_loop(&self, thread_id: &str, incoming_text: &str, now_ms: i64) -> bool {
@@ -475,38 +456,25 @@ pub(crate) fn scrub_web_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn each_bubble_spends_both_quotas_and_resets_the_next_turn_interval() {
+    fn split_reply_counts_once_even_at_capacity_and_respects_takeover() {
         let cfg = BotConfig {
-            max_replies_per_hour_per_thread: 2,
-            max_replies_per_hour_global: 3,
+            max_replies_per_hour_per_thread: 1,
+            max_replies_per_hour_global: 2,
             min_interval_secs_per_thread: 8,
             ..Default::default()
         };
-        let mut guard = GuardState::default();
-        guard.reserve_delivery(&cfg, "a", 1_000).unwrap();
-        assert_eq!(guard.remaining_messages(&cfg, "a"), Ok(1));
-        guard.reserve_bubble(&cfg, "a", 2_000).unwrap();
-        assert_eq!(
-            guard.reserve_delivery(&cfg, "a", 9_000),
-            Err("min_interval")
-        );
-        assert_eq!(
-            guard.reserve_bubble(&cfg, "a", 10_000),
-            Err("thread_hourly_cap")
-        );
-        guard.reserve_delivery(&cfg, "b", 11_000).unwrap();
-        assert_eq!(
-            guard.reserve_bubble(&cfg, "b", 12_000),
-            Err("global_hourly_cap")
-        );
-        guard
-            .reserve_delivery(&cfg, "a", ONE_HOUR_MS + 20_000)
-            .unwrap();
-        guard.mark_human_takeover("a", 1, ONE_HOUR_MS + 21_000);
-        assert_eq!(
-            guard.reserve_bubble(&cfg, "a", ONE_HOUR_MS + 22_000),
-            Err("human_takeover")
-        );
+        let mut g = GuardState::default();
+        g.reserve_delivery(&cfg, "a", 1_000).unwrap();
+        g.continue_delivery("a", 2_000).unwrap();
+        g.continue_delivery("a", 3_000).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg, "a", 10_000), Err("min_interval"));
+        assert_eq!(g.reserve_delivery(&cfg, "a", 12_000), Err("thread_hourly_cap"));
+        g.reserve_delivery(&cfg, "b", 13_000).unwrap();
+        g.continue_delivery("b", 14_000).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg, "c", 15_000), Err("global_hourly_cap"));
+        g.mark_human_takeover("b", 1, 15_000);
+        assert_eq!(g.continue_delivery("b", 16_000), Err("human_takeover"));
+        g.reserve_delivery(&cfg, "a", ONE_HOUR_MS + 20_000).unwrap();
     }
 
     use super::*;

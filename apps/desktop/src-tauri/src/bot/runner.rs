@@ -1147,7 +1147,7 @@ pub(crate) async fn execute_send_reply(
         {
             return Err("Hội thoại hoặc người gửi đã bị chặn.".into());
         }
-        let mut plan = match draft.action.as_str() {
+        let plan = match draft.action.as_str() {
             "react" => {
                 cfg.roles.iter().find(|r| r.id == draft.role_id)
                     .filter(|r| r.allow_reactions).ok_or("Vai trò không cho phép thả cảm xúc.")?;
@@ -1174,14 +1174,6 @@ pub(crate) async fn execute_send_reply(
         guard.reserve_delivery(&cfg, thread, now_ms()).map_err(|reason| {
             format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
         })?;
-        if let DeliveryPlan::Bubbles { chunks, .. } = &mut plan {
-            let left = guard.remaining_messages(&cfg, thread).unwrap_or(0);
-            if chunks.len() > left + 1 {
-                // Only the first send has been reserved. Deliver the original
-                // answer intact when the remaining bubbles would exceed quota.
-                *chunks = vec![draft.reply_text.trim().to_owned()];
-            }
-        }
         plan
     };
 
@@ -1210,11 +1202,10 @@ pub(crate) async fn execute_send_reply(
                         }
                         refresh_delivery(app, draft).await?;
                         let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
-                        let cfg = mgr.config.lock().await;
                         mgr.guard
                             .lock()
                             .await
-                            .reserve_bubble(&cfg, thread, now_ms())
+                            .continue_delivery(thread, now_ms())
                             .map_err(|reason| {
                                 format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
                             })?;
