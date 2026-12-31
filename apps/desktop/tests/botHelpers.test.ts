@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   botActionMeta,
+  botCanApprove,
   filterContactMemories,
   filterTopicMemories,
   formatMinutesLeft,
@@ -61,4 +62,14 @@ test("filterTopicMemories filters strictly by thread content and role/action met
   assert.equal(roleBadgeAccent("sales_cskh").label, "CSKH & Bán hàng");
   assert.equal(botActionMeta("handoff", "sent").label, "Chuyển người thật");
   assert.equal(formatMinutesLeft(600_000, 120_000), 8);
+});
+
+test("approval requires the assigned connected profile and a running bot", () => {
+  const cfg = {enabled: true, emergencyStopped: false, profileKey: "A"};
+  const owner = {key: "A", signedIn: true, active: false, connected: true};
+  assert.ok(botCanApprove(cfg, owner));
+  assert.ok(!botCanApprove(cfg, {...owner, key: "B"}));
+  assert.ok(!botCanApprove({...cfg, emergencyStopped: true}, owner));
+  assert.ok(!botCanApprove(cfg, {...owner, connected: false}));
+  assert.ok(!botCanApprove({...cfg, enabled: false}, owner));
 });

@@ -88,10 +88,10 @@ export function BotOverviewTab({
             </span>
             <div>
               <h2 className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-                Kích hoạt Tài khoản Bot đa năng (agy)
+                Tài khoản Bot
               </h2>
               <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                Chạy hoàn toàn trên hộp cát cô lập (khóa công cụ hệ thống Windows, chống rò rỉ chéo nhóm).
+                Bot có thể gửi ngữ cảnh hội thoại, tài liệu và chữ đọc từ ảnh đến dịch vụ AI đã chọn, kể cả ở chế độ chờ duyệt.
               </p>
             </div>
           </div>
@@ -108,7 +108,7 @@ export function BotOverviewTab({
                 color: config.enabled ? "#ffffff" : "var(--text-on-accent)",
               }}
             >
-              {config.enabled ? "Đang bật Bot · Tắt" : "Bật Bot tự động"}
+              {config.enabled ? "Đang bật Bot · Tắt" : "Bật Bot"}
             </button>
 
             <button
@@ -137,6 +137,7 @@ export function BotOverviewTab({
             <select
               data-testid="bot-profile-select"
               value={config.profileKey}
+              disabled={saving}
               onChange={(e) => {
                 const key = e.currentTarget.value;
                 const row = profiles.find((p) => p.key === key);
@@ -189,7 +190,7 @@ export function BotOverviewTab({
         <div className="rounded-2xl p-4 space-y-3" style={{ background: "var(--bg-surface)", border }}>
           <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
             <Sparkles size={14} style={{ color: "var(--accent)" }} />
-            Mặc định theo loại hội thoại & Phân tầng Model agy
+            Chế độ trả lời và mô hình AI
           </h3>
 
           <div className="grid grid-cols-2 gap-2.5 text-xs">
@@ -266,7 +267,7 @@ export function BotOverviewTab({
                 type="text"
                 value={config.fastModel}
                 onChange={(e) => void onSaveConfig({ ...config, fastModel: e.currentTarget.value })}
-                placeholder="Mặc định của agy"
+                placeholder="Dùng mô hình mặc định"
                 className="w-full rounded-xl px-2.5 py-2 outline-none"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
@@ -278,7 +279,7 @@ export function BotOverviewTab({
                 type="text"
                 value={config.smartModel}
                 onChange={(e) => void onSaveConfig({ ...config, smartModel: e.currentTarget.value })}
-                placeholder="Mặc định của agy"
+                placeholder="Dùng mô hình mặc định"
                 className="w-full rounded-xl px-2.5 py-2 outline-none"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
@@ -400,7 +401,7 @@ export function BotOverviewTab({
               Thử nghiệm phản hồi Bot ngay (mô phỏng an toàn, không gửi thật)
             </h3>
             <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              Kiểm tra cách agy áp dụng vai trò, kho tài liệu, trí nhớ và tra cứu Internet trước khi bật tự động.
+              Mô phỏng có thể gọi AI và tra cứu web nếu được phép. Không gửi tin đến Zalo.
             </p>
           </div>
         </div>

@@ -93,6 +93,9 @@ export interface BotMemoryStore {
 }
 
 export interface BotPendingDraft {
+  triggerId: string;
+  senderId: string;
+  roleId: string;
   id: string;
   profileKey: string;
   epoch: number;

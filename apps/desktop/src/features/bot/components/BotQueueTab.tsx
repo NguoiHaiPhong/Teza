@@ -8,6 +8,8 @@ import type {
 import { botActionMeta } from "../domain/botHelpers";
 
 export function BotQueueTab({
+  owner,
+  canApprove,
   drafts,
   handoffs,
   activity,
@@ -15,6 +17,8 @@ export function BotQueueTab({
   onDismissDraft,
   onResolveHandoff,
 }: {
+  owner: string;
+  canApprove: boolean;
   drafts: BotPendingDraft[];
   handoffs: BotHandoffAlert[];
   activity: BotActivityEntry[];
@@ -22,6 +26,7 @@ export function BotQueueTab({
   onDismissDraft: (draftId: string) => Promise<void>;
   onResolveHandoff: (handoffId: string) => Promise<void>;
 }) {
+  const [error, setError] = useState("");
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
   const border = "1px solid var(--border-subtle)";
@@ -29,6 +34,8 @@ export function BotQueueTab({
 
   return (
     <div className="space-y-5">
+      {error && <div role="alert" className="text-xs" style={{ color: "var(--danger-text)" }}>{error}</div>}
+      {!canApprove && drafts.length > 0 && <p className="text-xs">Đã khóa gửi. Kiểm tra trạng thái Bot và kết nối của tài khoản.</p>}
       {/* Handoff alerts (Human Escalation) */}
       {openHandoffs.length > 0 && (
         <div className="space-y-2">
@@ -82,7 +89,7 @@ export function BotQueueTab({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                      {d.threadTitle}
+                      {owner} → {d.threadTitle}
                     </span>
                     <span className="mx-1.5 opacity-60">·</span>
                     <span style={{ color: "var(--text-secondary)" }}>{d.senderName}</span>
@@ -99,13 +106,16 @@ export function BotQueueTab({
                 <div className="rounded-xl px-3 py-2 text-[11px]" style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}>
                   Tin đến: "{d.triggerPreview}"
                 </div>
-                <textarea
+                {d.action === "react" ? <div>Thả cảm xúc {d.emoji}</div> : <textarea
                   rows={3}
                   value={text}
-                  onChange={(e) => setEdits((prev) => ({ ...prev, [d.id]: e.currentTarget.value }))}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    setEdits(prev => ({ ...prev, [d.id]: value }));
+                  }}
                   className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
                   style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
-                />
+                />}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
@@ -118,11 +128,14 @@ export function BotQueueTab({
                   </button>
                   <button
                     type="button"
-                    disabled={sendingId === d.id}
+                    disabled={!canApprove || sendingId !== null || (d.action !== "react" && !text.trim())}
                     onClick={async () => {
+                      setError("");
                       setSendingId(d.id);
                       try {
                         await onApproveDraft(d.id, text);
+                      } catch (err) {
+                        setError("Chưa xác nhận gửi. Kiểm tra hội thoại trước khi thử lại. " + String(err));
                       } finally {
                         setSendingId(null);
                       }

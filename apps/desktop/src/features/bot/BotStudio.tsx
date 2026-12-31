@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bot,
@@ -15,6 +15,7 @@ import {
   type BotStatusSnapshot,
 } from "../../infrastructure/ipc/bot";
 import type { ProfileRow } from "../../infrastructure/ipc/profiles";
+import { botCanApprove } from "./domain/botHelpers";
 import { BotMemoryTab } from "./components/BotMemoryTab";
 import { BotOverviewTab } from "./components/BotOverviewTab";
 import { BotQueueTab } from "./components/BotQueueTab";
@@ -36,27 +37,23 @@ export function BotStudio({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
+  const latest = useRef(0);
+  const selected = profiles.find(p => p.key === status?.config.profileKey);
+  const requested = profiles.find(p => p.key === initialProfileKey);
+  const available = Boolean(selected?.signedIn && (selected.active || selected.connected));
+  const canApprove = botCanApprove(status?.config, selected);
   const reload = useCallback(async () => {
+    const request = ++latest.current;
     if (!botIpc.available()) return;
     try {
       const snap = await botIpc.getStatus();
-      // Pre-select the requested profile when opening from a specific AccountCard if no bot profile set yet.
-      if (initialProfileKey && !snap.config.profileKey) {
-        const row = profiles.find((p) => p.key === initialProfileKey);
-        const saved = await botIpc.saveConfig({
-          ...snap.config,
-          profileKey: initialProfileKey,
-          botName: row?.name || snap.config.botName,
-        });
-        setStatus({ ...snap, config: saved });
-      } else {
-        setStatus(snap);
-      }
+      if (latest.current !== request) return;
+      setStatus(snap);
       setError("");
     } catch (e) {
-      setError(String(e));
+      if (latest.current === request) setError(String(e));
     }
-  }, [initialProfileKey, profiles]);
+  }, []);
 
   useEffect(() => {
     void reload();
@@ -73,6 +70,7 @@ export function BotStudio({
     });
     return () => {
       alive = false;
+      ++latest.current;
       unsubs.forEach((f) => f());
     };
   }, [reload]);
@@ -82,6 +80,12 @@ export function BotStudio({
     setError("");
     try {
       const saved = await botIpc.saveConfig(next);
+      ++latest.current;
+      if (status?.config.profileKey !== saved.profileKey) {
+        setStatus(null);
+        await reload();
+        return;
+      }
       setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
     } catch (e) {
       setError(String(e));
@@ -94,6 +98,7 @@ export function BotStudio({
     setSaving(true);
     try {
       const saved = await botIpc.emergencyStop(stopped);
+      ++latest.current;
       setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
     } catch (e) {
       setError(String(e));
@@ -119,10 +124,10 @@ export function BotStudio({
             <div>
               <div className="flex items-center gap-2.5">
                 <Bot size={20} style={{ color: "var(--accent)" }} />
-                <h1 className="text-lg font-bold tracking-tight">Trợ lý Bot Đa năng (agy)</h1>
+                <h1 className="text-lg font-bold tracking-tight">Trợ lý Bot</h1>
                 {status?.config.enabled && !status.config.emergencyStopped && (
                   <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-400">
-                    Đang trực tuyến
+                    {available ? (selected?.active ? "Đã bật · Tài khoản chính" : "Đã bật · Đã kết nối nền") : "Đã bật · Chưa kết nối"}
                   </span>
                 )}
                 {status?.config.emergencyStopped && (
@@ -147,6 +152,16 @@ export function BotStudio({
             </button>
           </div>
 
+          {status && (
+            <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              Tài khoản Bot hiện tại <strong>{selected?.name || status.config.profileKey || "Chưa gán"}</strong>
+              {requested && requested.key !== status.config.profileKey && (
+                <button type="button" disabled={saving} className="ml-3 underline" onClick={() =>
+                  void handleSaveConfig({ ...status.config, enabled: false, profileKey: requested.key, botName: requested.name })
+                }>Chuyển sang {requested.name || requested.key} và tắt Bot</button>
+              )}
+            </div>
+          )}
           {error && (
             <div
               role="alert"
@@ -231,7 +246,10 @@ export function BotStudio({
             <BotMemoryTab onMemoryChanged={() => void reload()} />
           ) : (
             <BotQueueTab
-              drafts={status.pendingDrafts}
+              key={status.config.profileKey}
+              owner={selected?.name || status.config.profileKey}
+              canApprove={canApprove && !saving}
+              drafts={status.pendingDrafts.filter(d => d.profileKey === status.config.profileKey)}
               handoffs={status.handoffs}
               activity={status.recentActivity}
               onApproveDraft={async (id, text) => {

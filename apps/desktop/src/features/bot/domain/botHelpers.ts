@@ -96,3 +96,11 @@ export function botActionMeta(action: string, status: string): { label: string; 
 export function formatMinutesLeft(untilTs: number, nowMs: number): number {
   return Math.max(1, Math.ceil((untilTs - nowMs) / 60_000));
 }
+
+export function botCanApprove(
+  status: { enabled: boolean; emergencyStopped: boolean; profileKey: string } | undefined,
+  owner: { key: string; active: boolean; connected: boolean; signedIn: boolean } | undefined,
+): boolean {
+  return Boolean(status && owner && status.enabled && !status.emergencyStopped &&
+    status.profileKey === owner.key && owner.signedIn && (owner.active || owner.connected));
+}

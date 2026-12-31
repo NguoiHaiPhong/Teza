@@ -31,13 +31,14 @@ export function BotRolesTab({
 
   const border = "1px solid var(--border-subtle)";
 
+  const savedRole = JSON.stringify(config.roles.find(r => r.id === selectedRoleId) ?? config.roles[0]);
   useEffect(() => {
     const found = config.roles.find((r) => r.id === selectedRoleId) ?? config.roles[0];
     if (found) {
       setDraftRole(found);
       setKeywordsText(found.handoffKeywords.join(", "));
     }
-  }, [selectedRoleId, config.roles]);
+  }, [selectedRoleId, savedRole, config.profileKey]);
 
   async function reloadThreads() {
     if (!config.profileKey || !botIpc.available()) {
