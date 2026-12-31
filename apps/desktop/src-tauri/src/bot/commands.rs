@@ -254,6 +254,28 @@ pub(crate) async fn bot_list_memory(
     Ok(mgr.memory.lock().await.clone())
 }
 
+// Run inside write_memory so a simultaneous observation/import cannot race creation.
+fn save_manual_record<T>(
+    records: &mut std::collections::HashMap<String, T>,
+    key: &str,
+    record: T,
+    create_only: bool,
+    capacity: usize,
+) -> Result<(), String> {
+    match (records.contains_key(key), create_only) {
+        (true, true) => {
+            return Err("Mã này đã có trong trí nhớ. Hãy mở mục hiện có để chỉnh sửa.".into())
+        }
+        (false, false) => return Err("Mục này không còn tồn tại. Hãy tải lại trí nhớ.".into()),
+        (false, true) if records.len() >= capacity => {
+            return Err("Trí nhớ đã đầy. Hãy xóa bớt mục trước khi thêm mới.".into());
+        }
+        _ => {}
+    }
+    records.insert(key.to_owned(), record);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn bot_upsert_contact_memory(
     window: WebviewWindow,
@@ -261,6 +283,7 @@ pub(crate) async fn bot_upsert_contact_memory(
     mgr: State<'_, BotManager>,
     profile_key: String,
     mut profile: BotContactProfile,
+    create_only: bool,
 ) -> Result<BotContactProfile, String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
@@ -270,8 +293,13 @@ pub(crate) async fn bot_upsert_contact_memory(
         return Err("Thiếu mã người dùng (senderId).".into());
     }
     mgr.write_memory(&state.shared_root, &profile_key, |mem| {
-        mem.contacts.insert(clean.sender_id.clone(), clean.clone());
-        Ok(())
+        save_manual_record(
+            &mut mem.contacts,
+            &clean.sender_id,
+            clean.clone(),
+            create_only,
+            super::storage::MAX_CONTACTS,
+        )
     }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(clean)
@@ -302,6 +330,7 @@ pub(crate) async fn bot_upsert_topic_memory(
     mgr: State<'_, BotManager>,
     profile_key: String,
     mut topic: BotTopicMemory,
+    create_only: bool,
 ) -> Result<BotTopicMemory, String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
@@ -311,8 +340,13 @@ pub(crate) async fn bot_upsert_topic_memory(
         return Err("Thiếu mã hội thoại (threadId).".into());
     }
     mgr.write_memory(&state.shared_root, &profile_key, |mem| {
-        mem.topics.insert(clean.thread_id.clone(), clean.clone());
-        Ok(())
+        save_manual_record(
+            &mut mem.topics,
+            &clean.thread_id,
+            clean.clone(),
+            create_only,
+            super::storage::MAX_TOPICS,
+        )
     }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(clean)
@@ -434,4 +468,22 @@ pub(crate) async fn bot_test_simulate(
 ) -> Result<BotSimulateResult, String> {
     require_main_unlocked(&window, &state)?;
     run_simulation(&state, &mgr, &window.state::<crate::profiles::Profiles>(), request).await
+}
+
+#[cfg(test)]
+mod manual_record_tests {
+    use super::save_manual_record;
+
+    #[test]
+    fn creation_never_replaces_or_evicts_existing_records() {
+        let mut records = std::collections::HashMap::new();
+        save_manual_record(&mut records, "id", ("notes", 37), true, 1).unwrap();
+        assert!(save_manual_record(&mut records, "id", ("", 0), true, 1).is_err());
+        assert!(save_manual_record(&mut records, "new", ("", 0), true, 1).is_err());
+        assert!(save_manual_record(&mut records, "deleted", ("", 0), false, 1).is_err());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records["id"], ("notes", 37));
+        save_manual_record(&mut records, "id", ("edited", 37), false, 1).unwrap();
+        assert_eq!(records["id"], ("edited", 37));
+    }
 }

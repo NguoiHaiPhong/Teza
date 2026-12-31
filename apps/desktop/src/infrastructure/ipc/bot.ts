@@ -241,12 +241,12 @@ export const botIpc = {
   clearHumanTakeover: (threadId: string): Promise<void> =>
     invoke("bot_clear_human_takeover", { threadId }),
   listMemory: (profileKey: string): Promise<BotMemoryStore> => invoke("bot_list_memory", { profileKey }),
-  upsertContactMemory: (profileKey: string, profile: BotContactProfile): Promise<BotContactProfile> =>
-    invoke("bot_upsert_contact_memory", { profileKey, profile }),
+  upsertContactMemory: (profileKey: string, profile: BotContactProfile, mode: "create" | "edit"): Promise<BotContactProfile> =>
+    invoke("bot_upsert_contact_memory", { profileKey, profile, createOnly: mode === "create" }),
   deleteContactMemory: (profileKey: string, senderId: string): Promise<void> =>
     invoke("bot_delete_contact_memory", { profileKey, senderId }),
-  upsertTopicMemory: (profileKey: string, topic: BotTopicMemory): Promise<BotTopicMemory> =>
-    invoke("bot_upsert_topic_memory", { profileKey, topic }),
+  upsertTopicMemory: (profileKey: string, topic: BotTopicMemory, mode: "create" | "edit"): Promise<BotTopicMemory> =>
+    invoke("bot_upsert_topic_memory", { profileKey, topic, createOnly: mode === "create" }),
   deleteTopicMemory: (profileKey: string, threadId: string): Promise<void> =>
     invoke("bot_delete_topic_memory", { profileKey, threadId }),
   listPrimarySeedSources: (): Promise<BotPrimarySeedCandidate[]> =>
