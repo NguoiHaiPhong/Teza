@@ -77,49 +77,88 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     }
 }
 
-enum OutMsg {
-    Line(String),
-    Dirty,
+// A busy stream of notifications must not displace a completed command.
+// Replies apply backpressure to the async producer, never to the WS reducer.
+struct Outbox {
+    replies: tokio::sync::mpsc::Sender<String>,
+    status: tokio::sync::watch::Sender<bool>,
+    dirty: tokio::sync::mpsc::Sender<()>,
+    notices: tokio::sync::mpsc::Sender<String>,
 }
 
-static DIRTY_PENDING: AtomicBool = AtomicBool::new(false);
+struct OutboxReader {
+    replies: tokio::sync::mpsc::Receiver<String>,
+    status: tokio::sync::watch::Receiver<bool>,
+    dirty: tokio::sync::mpsc::Receiver<()>,
+    notices: tokio::sync::mpsc::Receiver<String>,
+}
 
-fn stdout_sender() -> &'static std::sync::mpsc::SyncSender<OutMsg> {
-    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<OutMsg>> =
-        std::sync::OnceLock::new();
+fn outbox() -> (Outbox, OutboxReader) {
+    use tokio::sync::{mpsc, watch};
+    let (replies, rx_replies) = mpsc::channel(24);
+    let (status, rx_status) = watch::channel(false);
+    let (dirty, rx_dirty) = mpsc::channel(1);
+    let (notices, rx_notices) = mpsc::channel(256);
+    (
+        Outbox {
+            replies,
+            status,
+            dirty,
+            notices,
+        },
+        OutboxReader {
+            replies: rx_replies,
+            status: rx_status,
+            dirty: rx_dirty,
+            notices: rx_notices,
+        },
+    )
+}
+
+impl OutboxReader {
+    async fn next(&mut self) -> Option<String> {
+        tokio::select! {
+            biased;
+            line = self.replies.recv() => line,
+            changed = self.status.changed() => {
+                changed.ok()?;
+                Some(if *self.status.borrow_and_update() { UP } else { DOWN }.to_owned())
+            }
+            Some(()) = self.dirty.recv() => Some(DIRTY.to_owned()),
+            line = self.notices.recv() => line,
+        }
+    }
+}
+
+fn stdout_sender() -> &'static Outbox {
+    static TX: std::sync::OnceLock<Outbox> = std::sync::OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<OutMsg>(256);
-        let _ = std::thread::Builder::new()
+        let (tx, mut rx) = outbox();
+        std::thread::Builder::new()
             .name("teza-profile-stdout".into())
             .spawn(move || {
-                for msg in rx {
-                    let line = match msg {
-                        OutMsg::Line(s) => s,
-                        OutMsg::Dirty => {
-                            DIRTY_PENDING.store(false, Ordering::Release);
-                            DIRTY.to_string()
-                        }
-                    };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("profile output runtime");
+                while let Some(line) = rt.block_on(rx.next()) {
                     let mut out = std::io::stdout().lock();
                     if writeln!(out, "{line}").is_err() || out.flush().is_err() {
                         break;
                     }
                 }
-            });
+            })
+            .expect("profile output thread");
         tx
     })
 }
 
-pub(crate) fn emit_line(line: String) {
-    let _ = stdout_sender().try_send(OutMsg::Line(line));
+pub(crate) async fn emit_reply(line: String) -> bool {
+    stdout_sender().replies.send(line).await.is_ok()
 }
 
 fn mark_dirty() {
-    if !DIRTY_PENDING.swap(true, Ordering::AcqRel)
-        && stdout_sender().try_send(OutMsg::Dirty).is_err()
-    {
-        DIRTY_PENDING.store(false, Ordering::Release);
-    }
+    // An occupied slot already represents all outstanding invalidations.
+    let _ = stdout_sender().dirty.try_send(());
 }
 
 #[cfg(windows)]
@@ -234,7 +273,7 @@ pub struct Headless;
 
 pub fn ws_status(app: &AppHandle, connected: bool) {
     if app.try_state::<Headless>().is_some() {
-        emit_line(if connected { UP } else { DOWN }.to_string());
+        stdout_sender().status.send_replace(connected);
     }
 }
 
@@ -272,7 +311,9 @@ pub fn incoming(app: &AppHandle, msg: &MessageDto, thread: &ThreadDto) {
             .state::<Profiles>()
             .allows(thread.kind == ThreadKind::Group)
     {
-        emit_line(format!("{MESSAGE}{}", thread.id));
+        let _ = stdout_sender()
+            .notices
+            .try_send(format!("{MESSAGE}{}", thread.id));
     }
 }
 
@@ -604,6 +645,40 @@ pub fn setup(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_notice_queue_preserves_command_replies_status_and_refresh() {
+        let (tx, mut rx) = outbox();
+        for i in 0..256 {
+            tx.notices.try_send(i.to_string()).unwrap();
+        }
+        assert!(tx.notices.try_send("overflow".into()).is_err());
+        tx.dirty.try_send(()).unwrap();
+        assert!(tx.dirty.try_send(()).is_err());
+        tx.status.send_replace(true);
+        tx.status.send_replace(false);
+        for i in 0..24 {
+            tx.replies.try_send(format!("reply:{i}")).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Backpressure on a full reply lane releases after the first read.
+            let (next, result) = tokio::join!(rx.next(), tx.replies.send("last".into()));
+            result.unwrap();
+            assert_eq!(next.as_deref(), Some("reply:0"));
+            for i in 1..24 {
+                assert_eq!(rx.next().await.unwrap(), format!("reply:{i}"));
+            }
+            assert_eq!(rx.next().await.as_deref(), Some("last"));
+            assert_eq!(rx.next().await.as_deref(), Some(DOWN));
+            assert_eq!(rx.next().await.as_deref(), Some(DIRTY));
+            assert_eq!(rx.next().await.as_deref(), Some("0"));
+            drop(rx);
+            assert!(tx.replies.send("closed".into()).await.is_err());
+        });
+    }
 
     #[test]
     fn background_status_only_invalidates_profiles_on_transitions() {

@@ -3,7 +3,8 @@
 //! is accepted from the renderer or transferred to the other profile.
 use crate::{
     background::{
-        emit_line, read_bounded_line, Headless, PipeLine, Workers, MAX_REQUEST_LINE_BYTES,
+        emit_reply, read_bounded_line, Headless, PipeLine, Workers, MAX_REPLY_LINE_BYTES,
+        MAX_REQUEST_LINE_BYTES,
     },
     commands::{chat, media},
     profiles::Profiles,
@@ -95,10 +96,30 @@ struct Response {
     reply: Reply,
 }
 
+fn response_line(id: u64, reply: Reply) -> String {
+    let error = match serde_json::to_string(&Response { id, reply }) {
+        Ok(data) if RESPONSE.len() + data.len() < MAX_REPLY_LINE_BYTES => {
+            return format!("{RESPONSE}{data}");
+        }
+        Ok(_) => "PROFILE_REPLY_TOO_LARGE",
+        Err(_) => "ENCODE_FAILED",
+    };
+    // Keep the original request ID even if the full payload cannot cross the pipe.
+    let fallback = json!({"id": id, "reply": {"Err": error}});
+    format!("{RESPONSE}{fallback}")
+}
+
+fn request_timeout(query: &Query) -> Duration {
+    match query {
+        Query::SendFile { .. } => Duration::from_secs(300),
+        _ => Duration::from_secs(35),
+    }
+}
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 
 pub struct Client {
-    tx: std::sync::mpsc::SyncSender<Request>,
+    tx: std::sync::mpsc::SyncSender<String>,
     next: AtomicU64,
     pending: Pending,
 }
@@ -113,14 +134,11 @@ impl Drop for Ticket<'_> {
 }
 impl Client {
     pub fn start(mut input: ChildStdin) -> std::io::Result<Arc<Self>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(24);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(24);
         std::thread::Builder::new()
             .name("teza-inbox-write".into())
             .spawn(move || {
-                for req in rx {
-                    let Ok(data) = serde_json::to_string(&req) else {
-                        break;
-                    };
+                for data in rx {
                     if writeln!(input, "{REQUEST}{data}").is_err() {
                         break;
                     }
@@ -161,13 +179,16 @@ impl Client {
             map.insert(id, tx);
         }
         let _cleanup = Ticket(&self.pending, id);
-        self.tx
-            .try_send(Request { id, query })
-            .map_err(|err| match err {
-                std::sync::mpsc::TrySendError::Full(_) => "PROFILE_BUSY",
-                std::sync::mpsc::TrySendError::Disconnected(_) => OFFLINE,
-            })?;
-        tokio::time::timeout(Duration::from_secs(35), rx)
+        let timeout = request_timeout(&query);
+        let data = serde_json::to_string(&Request { id, query }).map_err(|_| "ENCODE_FAILED")?;
+        if REQUEST.len() + data.len() >= MAX_REQUEST_LINE_BYTES {
+            return Err("PROFILE_REQUEST_TOO_LARGE".into());
+        }
+        self.tx.try_send(data).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(_) => "PROFILE_BUSY",
+            std::sync::mpsc::TrySendError::Disconnected(_) => OFFLINE,
+        })?;
+        tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| "PROFILE_TIMEOUT")?
             .map_err(|_| OFFLINE)?
@@ -194,20 +215,18 @@ pub fn serve(app: AppHandle) {
             let handle = app.clone();
             let sem = permits.clone();
             tauri::async_runtime::spawn(async move {
-                let reply = match sem.try_acquire_owned() {
-                    Ok(_permit) => execute(&handle, query).await,
-                    Err(_) => Err("PROFILE_BUSY".into()),
+                let permit = sem.try_acquire_owned();
+                let reply = if permit.is_ok() {
+                    execute(&handle, query).await
+                } else {
+                    Err("PROFILE_BUSY".into())
                 };
-                let data = serde_json::to_string(&Response { id, reply }).unwrap_or_else(|_| {
-                    serde_json::to_string(&Response {
-                        id,
-                        reply: Err("ENCODE_FAILED".into()),
-                    })
-                    .unwrap_or_default()
-                });
-                if !data.is_empty() {
-                    emit_line(format!("{RESPONSE}{data}"));
+                // Keep the permit while waiting so blocked writes cannot accumulate
+                // an unbounded number of media responses.
+                if !emit_reply(response_line(id, reply)).await {
+                    handle.exit(1);
                 }
+                drop(permit);
             });
         }
         app.exit(0);
@@ -665,7 +684,7 @@ pub(crate) async fn parallel_notice(window: WebviewWindow, key: String, serial: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn client() -> (Client, std::sync::mpsc::Receiver<Request>) {
+    fn client() -> (Client, std::sync::mpsc::Receiver<String>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         (
             Client {
@@ -760,6 +779,43 @@ mod tests {
         assert_eq!(reads[1].try_recv().unwrap().unwrap(), "second");
     }
     #[test]
+    fn oversized_response_resolves_the_right_ticket_without_timeout() {
+        let (client, _rx) = client();
+        let (tx, mut reply) = oneshot::channel();
+        client.pending.lock().unwrap().insert(77, tx);
+        let line = response_line(77, Ok(Value::String("x".repeat(MAX_REPLY_LINE_BYTES))));
+        assert!(line.len() < MAX_REPLY_LINE_BYTES);
+        assert!(client.accept(&line));
+        assert_eq!(
+            reply.try_recv().unwrap().unwrap_err(),
+            "PROFILE_REPLY_TOO_LARGE"
+        );
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_requests_fail_before_queueing_and_uploads_have_a_separate_timeout() {
+        let (client, rx) = client();
+        let upload = Query::SendFile {
+            epoch: 1,
+            thread: "shared".to_string(),
+            path: "x".repeat(MAX_REQUEST_LINE_BYTES),
+            caption: String::new(),
+        };
+        assert!(request_timeout(&upload) > request_timeout(&Query::List));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt.block_on(client.ask(upload)).unwrap_err(),
+            "PROFILE_REQUEST_TOO_LARGE"
+        );
+        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn disconnect_releases_waiters_without_waiting_for_timeout() {
         let (a, _rx) = client();
         let (tx, mut reply) = oneshot::channel();
@@ -795,12 +851,7 @@ mod tests {
             next: AtomicU64::new(1),
             pending: Default::default(),
         };
-        full.tx
-            .try_send(Request {
-                id: 99,
-                query: Query::List,
-            })
-            .unwrap();
+        full.tx.try_send("occupied".to_string()).unwrap();
         assert_eq!(
             rt.block_on(full.ask(Query::List)).unwrap_err(),
             "PROFILE_BUSY"
