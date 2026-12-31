@@ -351,10 +351,10 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     };
     if mgr.permit(ticket, &slot).await.is_none() { return; }
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &lookup_query, 4);
-    let web_hits = if role.allow_web_search
-        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&lookup_query))
+    let web_hits = if cfg.web_search_enabled && role.allow_web_search
+        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&latest_msg.text))
     {
-        search_web_snippets(&lookup_query, 4).await
+        search_web_snippets(&latest_msg.text, 4).await
     } else {
         Vec::new()
     };
@@ -475,7 +475,10 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         return;
     };
 
-    let parsed = parse_bot_decision(&raw_reply);
+    let mut parsed = parse_bot_decision(&raw_reply);
+    if parsed.action == "react" && !role.allow_reactions {
+        parsed = Default::default();
+    }
     if parsed.style_note.is_some() || parsed.topic_note.is_some() {
         let mut mem = mgr.memory.lock().await;
         if parsed.style_note.is_some() {

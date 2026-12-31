@@ -129,6 +129,7 @@ impl Default for BotThreadRule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct BotConfig {
+    pub web_search_enabled: bool,
     pub enabled: bool,
     pub emergency_stopped: bool,
     pub profile_key: String,
@@ -171,6 +172,7 @@ impl Default for BotConfig {
         Self {
             enabled: false,
             emergency_stopped: false,
+            web_search_enabled: false,
             profile_key: String::new(),
             bot_name: String::new(),
             default_dm_enabled: true,

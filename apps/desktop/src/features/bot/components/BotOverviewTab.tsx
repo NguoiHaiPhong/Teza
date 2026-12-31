@@ -289,9 +289,16 @@ export function BotOverviewTab({
         <div className="rounded-2xl p-4 space-y-3" style={{ background: "var(--bg-surface)", border }}>
           <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
             <ShieldCheck size={14} style={{ color: "#22c55e" }} />
-            Hàng rào chống spam & tự nhiên hóa
+            Hạn mức gửi và quyền tra cứu
           </h3>
 
+          <label className="flex items-start gap-2 text-xs">
+            <input type="checkbox" checked={config.webSearchEnabled} disabled={saving}
+              onChange={e => void onSaveConfig({ ...config, webSearchEnabled: e.currentTarget.checked })} />
+            <span>Cho phép các vai trò đã chọn tra cứu trên DuckDuckGo, kể cả khi chờ duyệt.
+              Bot chỉ gửi từ khóa công khai có sẵn về thời tiết, giá cả, thể thao, tin tức và luật.
+              Nội dung tin nhắn và chữ đọc từ ảnh không được gửi tới công cụ tìm kiếm.</span>
+          </label>
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <label className="space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Gom tin liên tiếp (giây)</span>

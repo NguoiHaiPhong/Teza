@@ -86,6 +86,7 @@ impl BotManager {
         let switched = cfg.profile_key != next.profile_key;
         if switched {
             next.enabled = false;
+            next.web_search_enabled = false;
             next.thread_rules.clear();
             next.blacklist_sender_ids.clear();
             next.blacklist_thread_ids.clear();

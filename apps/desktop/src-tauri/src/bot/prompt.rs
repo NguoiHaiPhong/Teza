@@ -21,7 +21,7 @@ use super::web_search::{format_web_hits_for_prompt, needs_web_search, search_web
 use super::BotManager;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct ParsedBotDecision {
     pub action: String,
     pub reply_text: String,
@@ -34,7 +34,7 @@ pub(crate) struct ParsedBotDecision {
 impl Default for ParsedBotDecision {
     fn default() -> Self {
         Self {
-            action: "reply".to_string(),
+            action: "ignore".to_string(),
             reply_text: String::new(),
             emoji: None,
             handoff_reason: None,
@@ -45,48 +45,30 @@ impl Default for ParsedBotDecision {
 }
 
 pub(crate) fn parse_bot_decision(raw: &str) -> ParsedBotDecision {
-    let trimmed = raw.trim();
-    let json_slice = extract_json_object(trimmed);
-    if let Some(slice) = json_slice {
-        if let Ok(mut parsed) = serde_json::from_str::<ParsedBotDecision>(slice) {
-            parsed.action = parsed.action.trim().to_ascii_lowercase();
-            if !matches!(
-                parsed.action.as_str(),
-                "reply" | "quote_reply" | "react" | "handoff" | "ignore"
-            ) {
-                parsed.action = if parsed.reply_text.trim().is_empty() {
-                    "ignore".to_string()
-                } else {
-                    "reply".to_string()
-                };
-            }
-            parsed.reply_text = parsed.reply_text.trim().chars().take(1800).collect();
-            return parsed;
+    // Never turn an exception, a truncated object or internal notes into a public reply.
+    let text = raw.trim();
+    let body = text.strip_prefix("```json").or_else(|| text.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```")).unwrap_or(text).trim();
+    let Ok(mut decision) = serde_json::from_str::<ParsedBotDecision>(body) else {
+        return ParsedBotDecision::default();
+    };
+    decision.action = decision.action.trim().to_ascii_lowercase();
+    decision.reply_text = decision.reply_text.trim().to_owned();
+    match decision.action.as_str() {
+        "reply" | "quote_reply" if !decision.reply_text.is_empty() && decision.reply_text.chars().count() <= 1800 => {
+            // Preserve optional display metadata. Dispatch performs exactly one action.
+            decision.emoji = decision.emoji.filter(|s| matches!(s.as_str(), "👍" | "❤️" | "😆" | "😮"));
         }
-    }
-    let clean: String = trimmed.chars().take(1800).collect();
-    if clean.is_empty() {
-        ParsedBotDecision {
-            action: "ignore".to_string(),
-            ..Default::default()
+        "react" if matches!(decision.emoji.as_deref(), Some("👍" | "❤️" | "😆" | "😮")) => {
+            decision.reply_text.clear();
         }
-    } else {
-        ParsedBotDecision {
-            action: "reply".to_string(),
-            reply_text: clean,
-            ..Default::default()
+        "handoff" | "ignore" => {
+            decision.reply_text.clear();
+            decision.emoji = None;
         }
+        _ => return ParsedBotDecision::default(),
     }
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end > start {
-        Some(&raw[start..=end])
-    } else {
-        None
-    }
+    decision
 }
 
 pub(crate) fn select_role<'a>(cfg: &'a BotConfig, role_id: &str) -> &'a BotRolePreset {
@@ -224,16 +206,8 @@ pub(crate) async fn run_simulation(
     let memory_ctx = build_memory_context(&mem, tid, &[sid.to_string()]);
     let memory_used = !memory_ctx.is_empty();
 
-    let allow_web = req.allow_web_search.unwrap_or(role.allow_web_search);
-    let do_web = allow_web
-        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&req.message_text));
-    let web_hits = if do_web {
-        search_web_snippets(&req.message_text, 4).await
-    } else {
-        Vec::new()
-    };
-    let web_sources: Vec<String> = web_hits.iter().map(|h| h.title.clone()).collect();
-
+    let allow_web = cfg.web_search_enabled && role.allow_web_search
+        && req.allow_web_search.unwrap_or(true);
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &req.message_text, 4);
     let knowledge_sources: Vec<String> = kb_hits.iter().map(|h| h.source_file.clone()).collect();
 
@@ -251,6 +225,15 @@ pub(crate) async fn run_simulation(
             latency_ms: started.elapsed().as_millis() as u64,
         });
     }
+
+    let do_web = allow_web
+        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&req.message_text));
+    let web_hits = if do_web {
+        search_web_snippets(&req.message_text, 4).await
+    } else {
+        Vec::new()
+    };
+    let web_sources: Vec<String> = web_hits.iter().map(|h| h.title.clone()).collect();
 
     let system_prompt = build_bot_system_prompt(
         if cfg.bot_name.is_empty() { "Trợ lý Teza" } else { &cfg.bot_name },
@@ -333,7 +316,22 @@ mod tests {
         assert_eq!(d.style_note.as_deref(), Some("lịch sự"));
 
         let plain = parse_bot_decision("Chào bạn, mình có thể giúp gì?");
-        assert_eq!(plain.action, "reply");
-        assert!(plain.reply_text.contains("Chào bạn"));
+        assert_eq!(plain.action, "ignore");
+        assert!(plain.reply_text.is_empty());
+    }
+
+    #[test]
+    fn invalid_or_incomplete_output_is_never_sent() {
+        for input in [
+            r#"{"action":"reply","styleNote":"internal"#,
+            r#"{"action":"send","replyText":"no"}"#,
+            r#"{"replyText":"no"}"#,
+            r#"{"action":"reply","replyText":"x","extra":"no"}"#,
+            r#"{"action":"react","emoji":"not supported"}"#,
+        ] {
+            let result = parse_bot_decision(input);
+            assert_eq!(result.action,"ignore");
+            assert!(result.reply_text.is_empty());
+        }
     }
 }

@@ -225,7 +225,7 @@ export function BotRolesTab({
                   onChange={(e) => setDraftRole({ ...draftRole, allowWebSearch: e.currentTarget.checked })}
                 />
                 <Globe size={13} style={{ color: "#10b981" }} />
-                <span>Tra cứu Internet thời gian thực</span>
+                <span>Tra cứu chủ đề công khai khi được bật ở Tổng quan</span>
               </label>
               <label className="inline-flex items-center gap-1.5">
                 <input

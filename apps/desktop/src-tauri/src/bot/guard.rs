@@ -311,21 +311,30 @@ pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option
     None
 }
 
-/// Scrub phone numbers, bank accounts, emails, and long numeric IDs before sending any query
-/// to an external search engine.
+/// Construct external queries from public topics only. No substring from the
+/// conversation, OCR text, contact memory or knowledge files is sent to search.
 pub(crate) fn scrub_web_query(raw: &str) -> String {
-    let mut out = Vec::new();
-    for token in raw.split_whitespace() {
-        if token.contains('@') && token.contains('.') {
-            continue;
-        }
-        let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
-        if digit_count >= 8 {
-            continue;
-        }
-        out.push(token);
+    let input = strip_vi_accents(raw).to_lowercase();
+    let tokens = input.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let haystack = format!(" {tokens} ");
+    let topics = [
+        ("gia vang","giá vàng hôm nay"), ("ty gia","tỷ giá hôm nay"),
+        ("thoi tiet","thời tiết hôm nay"), ("weather","weather today"),
+        ("lich thi dau","lịch thi đấu hôm nay"), ("ket qua bong da","kết quả bóng đá"),
+        ("gia xang","giá xăng hôm nay"), ("chung khoan","chứng khoán hôm nay"),
+        ("bitcoin","giá bitcoin"), ("btc","giá bitcoin"), ("usd","tỷ giá USD"),
+        ("luat moi","luật mới Việt Nam"), ("tin tuc","tin tức hôm nay"), ("news","latest news"),
+    ];
+    let Some((_, topic)) = topics.iter().find(|(key,_)| haystack.contains(&format!(" {key} "))) else {
+        return String::new();
+    };
+    let region = [("ha noi","Hà Nội"), ("ho chi minh","TP Hồ Chí Minh"), ("hai phong","Hải Phòng"),
+        ("da nang","Đà Nẵng"), ("can tho","Cần Thơ"), ("viet nam","Việt Nam")];
+    if let Some((_, city)) = region.iter().find(|(key,_)| haystack.contains(&format!(" {key} "))) {
+        format!("{topic} {city}")
+    } else {
+        topic.to_string()
     }
-    out.join(" ").chars().take(180).collect()
 }
 
 #[cfg(test)]
@@ -395,5 +404,8 @@ mod tests {
         assert!(!clean.contains("gmail.com"));
         assert!(!clean.contains("0912345678"));
         assert!(!clean.contains("19034567890123"));
+        assert_eq!(scrub_web_query("090 111 2222 OTP 654321 thời tiết Hải Phòng"),"thời tiết hôm nay Hải Phòng");
+        assert!(scrub_web_query("Tìm trên mạng mã đơn riêng 654321").is_empty());
+        assert!(!BotConfig::default().web_search_enabled);
     }
 }
