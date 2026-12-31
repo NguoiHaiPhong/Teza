@@ -396,7 +396,8 @@ impl Profiles {
         live: &Session,
         workers: &crate::background::Workers,
     ) -> Result<Vec<ProfileRow>, String> {
-        let idx = self.index.lock().map_err(|_| BAD)?;
+        // Drop the index guard before filesystem access or worker lookups.
+        let idx = self.index.lock().map_err(|_| BAD)?.clone();
         Ok(idx
             .slots
             .iter()

@@ -1999,7 +1999,6 @@ pub(crate) fn upsert_ws_non_poll_batch_with_fallback(
 pub(crate) enum WsExpiredAction {
     ClearSession,
     RetryAfter(std::time::Duration),
-    PauseWithoutClearing,
 }
 
 pub(crate) fn decide_ws_expired_action(
@@ -2012,7 +2011,8 @@ pub(crate) fn decide_ws_expired_action(
         | zalo_core::session::SessionStatus::Unreachable => match recent_recoveries {
             0 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(4)),
             1 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(10)),
-            _ => WsExpiredAction::PauseWithoutClearing,
+            // A headless profile has no window to restart a stopped receiver.
+            _ => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(60)),
         },
     }
 }
@@ -2244,19 +2244,11 @@ pub(crate) async fn restart_ws_worker(
                                 "[teza][ws] WS closed with code={code} ({message}) while HTTP session is {:?}; preserving session.json and retrying in {}s (attempt {})",
                                 http_status,
                                 delay.as_secs(),
-                                recent + 1
+                                recent.saturating_add(1)
                             );
                             let _ = app.emit("core://connection-status", socket::WsStatus::Reconnecting);
                             crate::background::ws_status(&app, false);
                             retry_delay = Some(delay);
-                        }
-                        WsExpiredAction::PauseWithoutClearing => {
-                            eprintln!(
-                                "[teza][ws] WS repeatedly closed with code={code} ({message}) while HTTP session is {:?}; pausing reconnect without deleting session.json",
-                                http_status
-                            );
-                            let _ = app.emit("core://connection-status", socket::WsStatus::Reconnecting);
-                            crate::background::ws_status(&app, false);
                         }
                     }
                     break;
@@ -4087,8 +4079,17 @@ pub(crate) async fn restart_ws_worker(
             let Some(delay) = retry_delay else {
                 break;
             };
+            if let Some(st) = app.try_state::<AppState>() {
+                let mut sender = st.account.ws_cmd_tx.lock().await;
+                if is_matching_account_epoch(&app, ws_epoch) {
+                    sender.take();
+                    st.account.phone_sync.set_ws_connected(false);
+                }
+            }
             tokio::time::sleep(delay).await;
-            if !is_matching_account_epoch(&app, ws_epoch) {
+            if !is_matching_account_epoch(&app, ws_epoch)
+                || !sess_arc_for_ws.lock().await.is_authenticated()
+            {
                 break;
             }
             saw_reconnect = true;
@@ -5502,10 +5503,18 @@ mod tests {
             decide_ws_expired_action(&SessionStatus::Valid, 1),
             WsExpiredAction::RetryAfter(Duration::from_secs(10))
         );
-        assert_eq!(
-            decide_ws_expired_action(&SessionStatus::Valid, 2),
-            WsExpiredAction::PauseWithoutClearing
-        );
+        for attempts in [2, 3, u32::MAX] {
+            for status in [SessionStatus::Valid, SessionStatus::Unreachable] {
+                assert_eq!(
+                    decide_ws_expired_action(&status, attempts),
+                    WsExpiredAction::RetryAfter(Duration::from_secs(60))
+                );
+            }
+            assert_eq!(
+                decide_ws_expired_action(&SessionStatus::Expired { code: 102 }, attempts),
+                WsExpiredAction::ClearSession
+            );
+        }
         assert_eq!(
             decide_ws_expired_action(&SessionStatus::Unreachable, 0),
             WsExpiredAction::RetryAfter(Duration::from_secs(4))

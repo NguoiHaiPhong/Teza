@@ -240,6 +240,12 @@ pub fn ws_status(app: &AppHandle, connected: bool) {
 
 const DIRTY: &str = "teza-profile:dirty";
 const REFRESH: &str = "teza://background-inbox-dirty";
+const STATUS: &str = "teza://background-profile-status";
+
+fn status_changed(online: &AtomicBool, connected: bool) -> bool {
+    online.swap(connected, Ordering::AcqRel) != connected
+}
+
 const MESSAGE: &str = "teza-profile:incoming:";
 
 fn eligible(msg: &MessageDto, thread: &ThreadDto) -> bool {
@@ -367,8 +373,11 @@ impl Worker {
                         DIRTY => {
                             let _ = app.emit_to("main", REFRESH, &slot);
                         }
-                        UP => online.store(true, Ordering::Release),
-                        DOWN => online.store(false, Ordering::Release),
+                        UP | DOWN => {
+                            if status_changed(&online, line == UP) {
+                                let _ = app.emit_to("main", STATUS, &slot);
+                            }
+                        }
                         _ => {
                             let added =
                                 recent.lock().unwrap_or_else(|e| e.into_inner()).push(&line);
@@ -392,7 +401,7 @@ impl Worker {
                         .map(|pos| guard.remove(pos))
                 };
                 drop(removed);
-                let _ = app.emit_to("main", REFRESH, &slot);
+                let _ = app.emit_to("main", STATUS, &slot);
             })?;
         Ok(worker)
     }
@@ -434,8 +443,10 @@ impl Default for Workers {
 }
 impl Workers {
     pub fn start(&self, app: &AppHandle, profiles: &Profiles) {
+        // Never acquire the profile index while holding the worker pool.
+        let keys = profiles.background_keys();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        for key in profiles.background_keys() {
+        for key in keys {
             if !pool.iter().any(|w| w.key == key) {
                 match Worker::spawn(
                     app.clone(),
@@ -593,6 +604,17 @@ pub fn setup(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_status_only_invalidates_profiles_on_transitions() {
+        let online = AtomicBool::new(false);
+        assert!(!status_changed(&online, false));
+        assert!(status_changed(&online, true));
+        assert!(!status_changed(&online, true));
+        assert!(status_changed(&online, false));
+        assert!(!online.load(Ordering::Acquire));
+    }
+
     #[test]
     fn simultaneous_notices_preserve_slot_and_original_destination() {
         let mut a = Recent::default();

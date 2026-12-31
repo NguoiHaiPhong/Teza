@@ -90,10 +90,12 @@ export function useProfiles(options?: {
       }, 200);
     }
 
+    let latestRequest = 0;
     async function reloadAll() {
+      const request = ++latestRequest;
       try {
         const rows = await profilesIpc.list();
-        if (!alive) return;
+        if (!alive || request !== latestRequest) return;
         const live = rows.filter((p) => p.active || (p.background && p.signedIn));
         multiAccount = rows.length > 1;
         liveKeys.clear();
@@ -115,7 +117,7 @@ export function useProfiles(options?: {
           for (const row of live) void load(row.key);
         }
       } catch {
-        if (!alive) return;
+        if (!alive || request !== latestRequest) return;
         liveKeys.clear();
         activeKey = "";
         multiAccount = false;
@@ -133,6 +135,7 @@ export function useProfiles(options?: {
         if (activeKey) invalidate(activeKey);
       };
       subscriptions.push(
+        profilesIpc.onStatus(() => { void reloadAll(); }),
         profilesIpc.onInboxChanged((slot) => {
           if (!liveKeys.has(slot)) {
             void reloadAll();
