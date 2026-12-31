@@ -378,6 +378,57 @@ pub(crate) fn looks_like_question_or_help(text: &str) -> bool {
     false
 }
 
+// Only exempt clear educational questions for the stock Auto preset. A real
+// complaint, an incident or a user's own escalation rules always take priority.
+fn general_policy_question(text: &str, keyword: &str, role: &BotRolePreset) -> bool {
+    if role.id != "auto_adaptive"
+        || role.kind != super::types::BotRoleKind::Auto
+        || !matches!(keyword, "hoan tien" | "khieu nai" | "lua dao")
+    {
+        return false;
+    }
+    let informational = [
+        "la gi",
+        "khai niem",
+        "dinh nghia",
+        "phan biet",
+        "phan tich",
+        "cach phong tranh",
+        "vi du ve",
+        "giai thich",
+        "so sanh",
+    ];
+    let personal = [
+        "toi bi",
+        "minh bi",
+        "em bi",
+        "cho toi",
+        "cho minh",
+        "cho em",
+        "don hang",
+        "ma don",
+        "bi lua",
+        "vua bi",
+        "yeu cau",
+        "doi hoan",
+        "muon hoan",
+        "khong nhan duoc",
+        "da chuyen",
+        "mat tien",
+        "khan cap",
+    ];
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = format!(" {words} ");
+    let has = |s: &&str| words.contains(&format!(" {s} "));
+    informational.iter().any(has)
+        && !personal.iter().any(has)
+        && role.handoff_keywords == super::types::auto_adaptive_preset().handoff_keywords
+}
+
 pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option<String> {
     if role.handoff_keywords.is_empty() {
         return None;
@@ -385,7 +436,10 @@ pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option
     let lower = strip_vi_accents(text).to_lowercase();
     for kw in &role.handoff_keywords {
         let norm_kw = strip_vi_accents(kw).to_lowercase();
-        if !norm_kw.is_empty() && lower.contains(&norm_kw) {
+        if !norm_kw.is_empty()
+            && lower.contains(&norm_kw)
+            && !general_policy_question(&lower, &norm_kw, role)
+        {
             return Some(kw.clone());
         }
     }
@@ -456,6 +510,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn auto_explains_general_concepts_but_respects_personal_and_custom_handoffs() {
+        let mut role = crate::bot::types::auto_adaptive_preset();
+        for msg in [
+            "Chính sách hoàn tiền là gì?",
+            "Định nghĩa khiếu nại",
+            "Cách phòng tránh lừa đảo?",
+        ] {
+            assert!(detect_handoff_keyword(msg, &role).is_none(), "{msg}");
+        }
+        for msg in [
+            "Hoàn tiền",
+            "Tôi yêu cầu hoàn tiền",
+            "Giải thích vì sao đơn hàng chưa hoàn tiền",
+            "Tôi vừa bị lừa đảo, phải làm gì?",
+            "Khiếu nại là gì, cho gặp quản lý",
+            "Sự cố khẩn",
+        ] {
+            assert!(detect_handoff_keyword(msg, &role).is_some(), "{msg}");
+        }
+        role.handoff_keywords = vec!["hoàn tiền".into()];
+        assert!(detect_handoff_keyword("Hoàn tiền là gì?", &role).is_some());
+        let sales = crate::bot::types::default_role_presets()
+            .into_iter()
+            .find(|r| r.id == "sales_cskh")
+            .unwrap();
+        assert!(detect_handoff_keyword("Hoàn tiền là gì?", &sales).is_some());
+    }
 
     #[test]
     fn guard_enforces_human_takeover_rate_limits_and_group_triggers() {
