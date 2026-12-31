@@ -48,6 +48,7 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 | **Chuyển khoản nhanh từ tin nhắn** | Tự nhận diện STK + ngân hàng + số tiền trong tin nhắn đến → mở mã **VietQR offline tức thì**; lưu sẵn STK cá nhân để gửi nhanh bằng lệnh `/stk` |
 | **Sao chép chữ trên ảnh & chụp màn hình** | **Live Text bôi đen chữ ngay trên ảnh** + **OCR tiếng Việt offline (~106 ms)** ngay trên CPU + **Chụp màn hình toàn cục có Ghim ảnh nổi (`Pin to Screen`)** |
 | **Làm việc đa nhiệm / nhiều màn hình** | Tách **nhiều cửa sổ chat nổi (Pop-out)** + **cửa sổ xem ảnh/video độc lập có ghim luôn trên cùng** + **ghim tin không giới hạn** |
+| **Quản lý nhiều tài khoản cùng lúc** | **Đa tài khoản & Hộp thư chung** với dữ liệu tách biệt, chạy nền nhận tin đồng thời, chuyển tab ngay trên thanh tiêu đề gọn gàng, gán nhãn phân loại và đồng bộ chung cài đặt giao diện/cỡ chữ |
 | **Xử lý cuộc gọi & chép lời trực tiếp** | Điều khiển gọn ngay trong thẻ hội thoại, **thu nhỏ & tắt chuông cuộc gọi đến** khi bận, **ghi âm cuộc gọi theo tài khoản**, **phụ đề trực tiếp (`CC`)** & chép lời tin nhắn thoại offline (*TinyASR*) |
 | **Thông báo gọn đẹp & không mất thông báo điện thoại** | **1–5 thẻ thông báo xếp chồng** tùy chỉnh nhanh + **thông báo nổi ngay trong khung Teza** khi đang ở hội thoại khác; tự ngừng đánh dấu đã đọc khi rời cửa sổ để điện thoại luôn nhận đủ tin |
 | **Chủ động quyền riêng tư & bảo mật** | Tắt trạng thái *"Đang soạn tin"* độc lập 2 chiều, **khóa ứng dụng bằng mã PIN (`Ctrl+L`)**, dữ liệu & kho media trên đĩa **mã hóa hoàn toàn** |

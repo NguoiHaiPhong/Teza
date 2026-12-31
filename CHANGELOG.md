@@ -2,6 +2,14 @@
 
 Mọi thay đổi đáng chú ý của Teza Desktop được tóm gọn theo từng phiên bản dưới đây. Nội dung này được hiển thị trong mục **Lịch sử phiên bản** ngoại tuyến của ứng dụng, hộp thoại **Có gì mới** và trang GitHub Releases.
 
+## [0.14.58] - 2026-12-31
+- [Mới] **Đa tài khoản & Hộp thư chung**: đăng nhập và chạy nền đồng thời nhiều tài khoản với dữ liệu hoàn toàn tách biệt; chuyển nhanh giữa **Hộp thư chung** và từng tài khoản ngay trên thanh tiêu đề gọn gàng (chỉ hiển thị các tab tài khoản khi có từ 2 tài khoản trở lên, dùng chung một thanh bên duy nhất); vào **Menu chính `≡` → Đa tài khoản** để gán nhãn phân loại, kéo-thả sắp xếp thứ tự, bật/tắt kết nối nền và chọn tài khoản hiển thị trong Hộp thư chung.
+- [Mới] **Nhắn tin trọn vẹn ngay trong Hộp thư chung**: hỗ trợ trả lời trích dẫn, thả cảm xúc, gửi ảnh và nhiều tệp đúng hội thoại gốc ngay cả khi chuyển tab, xem ảnh phóng to, đồng bộ đầy đủ 3 chế độ hiển thị tin nhắn đã thu hồi, lọc theo tài khoản/chưa đọc và mở đúng hội thoại khi bấm vào thông báo của tài khoản nền.
+- [Cải tiến] **Đồng bộ cài đặt giao diện & dùng chung tài nguyên giữa các tài khoản**: tất cả tài khoản dùng chung màu chủ đề, cỡ chữ, mật độ hiển thị, ngôn ngữ và các gói nhận diện chữ/giọng nói trên máy — không bị đặt lại giao diện mặc định hay tải lặp lại dữ liệu khi chuyển tài khoản chính.
+- [Cải tiến] **Tái cấu trúc giao diện gọn mượt hơn**: tách biệt các khu vực hội thoại, cài đặt, gọi thoại, dịch thuật và gửi tệp để ứng dụng phản hồi nhanh, ổn định vị trí cuộn và giảm giật khi nhiều nhóm nhận tin đồng thời.
+- [Sửa lỗi] **Khôi phục đúng nhóm chat khi có tin mới sau khi xóa lịch sử**: nhóm đã xóa hội thoại cục bộ sẽ tự hiện lại đúng tên và ảnh đại diện nhóm trên danh sách, thông báo nổi, đọc giọng nói và Buzz thay vì hiển thị nhầm tên người gửi.
+- [Sửa lỗi] **Ổn định kết nối nền, phiên đăng nhập và tin nhắn hẹn giờ**: bảo vệ phiên đăng nhập khi chuyển đổi tài khoản hoặc gián đoạn mạng tạm thời, tự động kết nối lại tài khoản chạy nền, ưu tiên phản hồi khung chat khi nhiều thông báo đến dồn dập và giữ an toàn tệp đính kèm dùng chung cho tin nhắn hẹn giờ.
+
 ## [0.14.57] - 2026-12-30
 - [Sửa lỗi] **Tự phục hồi kết nối gửi tin nhắn, ảnh và nhãn dán ngay sau khi cập nhật**: khi phiên kết nối vừa khởi tạo gặp lỗi mạng hoặc proxy hệ thống, Teza tự làm mới kết nối và chuyển sang máy chủ dự phòng (giữ nguyên mã tin để không gửi trùng) thay vì phải thoát ứng dụng mở lại, đồng thời hiển thị rõ nguyên nhân lỗi mạng để dễ xử lý.
 - [Sửa lỗi] **Hết biểu tượng Teza trùng lặp ở khay hệ thống Windows**: gỡ sạch biểu tượng khay hệ thống và ngắt kết nối nền gọn gàng khi thoát ứng dụng hoặc tự cập nhật, không còn để lại nhiều biểu tượng thừa phải rê chuột mới biến mất.
