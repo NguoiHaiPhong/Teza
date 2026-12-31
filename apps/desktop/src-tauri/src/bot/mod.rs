@@ -1,11 +1,13 @@
 //! Multi-Role Autonomous Bot subsystem (`agy` ACP + 3-Tier Memory + Knowledge Packs + Guardrails).
 //! Runs cleanly inside the foreground parent process, routing reads/sends through the isolated
 //! multi-account worker pipe so single-account users incur zero overhead when Bot is disabled.
+pub(crate) mod ai_source;
 pub(crate) mod commands;
 pub(crate) mod guard;
 pub(crate) mod knowledge;
 pub(crate) mod memory;
 pub(crate) mod ocr_helper;
+pub(crate) mod preflight;
 pub(crate) mod prompt;
 pub(crate) mod runner;
 pub(crate) mod storage;
@@ -27,6 +29,10 @@ pub(crate) struct BotManager {
     // Readers may update the current account, but must release this guard before
     // waiting on AI/network I/O. Every delayed continuation revalidates its ticket.
     pub(crate) generation: tokio::sync::RwLock<u64>,
+    check_lock: Mutex<()>,
+    restore_on_start: bool,
+    pub(crate) restore_pending_unlock: std::sync::atomic::AtomicBool,
+    restore_error: Mutex<Option<String>>,
     pub(crate) config: Mutex<BotConfig>,
     pub(crate) seed_preview: Mutex<Option<seed_plan::Plan>>,
     pub(crate) memory: Mutex<BotMemoryStore>,
@@ -46,11 +52,17 @@ pub(crate) struct BotManager {
 
 impl BotManager {
     pub(crate) fn new(shared_root: &Path) -> Self {
-        let cfg = load_config(shared_root);
+        let mut cfg = load_config(shared_root);
+        let restore_on_start = cfg.enabled && !cfg.emergency_stopped;
+        if restore_on_start { cfg.enabled = false; }
         let mem = load_memory(shared_root, &cfg.profile_key);
         let act = load_activity(shared_root, &cfg.profile_key);
         Self {
             generation: Default::default(),
+            check_lock: Mutex::new(()),
+            restore_on_start,
+            restore_pending_unlock: std::sync::atomic::AtomicBool::new(false),
+            restore_error: Mutex::default(),
             config: Mutex::new(cfg),
             seed_preview: Mutex::default(),
             memory: Mutex::new(mem),
@@ -104,8 +116,13 @@ impl BotManager {
             && !slot.is_empty() && cfg.profile_key == slot).then_some(generation)
     }
 
-    pub(crate) async fn replace_config(&self, root: &Path, mut next: BotConfig, emergency: bool) -> Result<BotConfig, String> {
+    async fn replace_config(
+        &self, root: &Path, mut next: BotConfig, emergency: bool, expected: Option<u64>,
+    ) -> Result<BotConfig, String> {
         let mut generation = self.generation.write().await;
+        if expected.is_some_and(|ticket| ticket != *generation) {
+            return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
+        }
         let mut cfg = self.config.lock().await;
         if emergency {
             let stop = next.emergency_stopped;
@@ -117,6 +134,18 @@ impl BotManager {
         }
         next = storage::sanitize_config(next);
         let switched = cfg.profile_key != next.profile_key;
+        if switched {
+            next.ai_source_key.clear();
+        }
+        if next.ai_source_key == next.profile_key {
+            next.ai_source_key.clear();
+        }
+        let source_changed = switched || next.ai_source_key != cfg.ai_source_key;
+        if source_changed {
+            next.enabled = false;
+            next.fast_model.clear();
+            next.smart_model.clear();
+        }
         if switched {
             next.enabled = false;
             next.web_search_enabled = false;
@@ -133,11 +162,17 @@ impl BotManager {
             return result;
         }
         *generation += 1;
+        self.restore_pending_unlock
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.restore_error.lock().await.take();
         self.seed_preview.lock().await.take();
         self.cancel_all_in_flight().await;
         if next.emergency_stopped { cfg.emergency_stopped = true; }
         if !next.enabled { cfg.enabled = false; }
         let saved = result?;
+        if source_changed {
+            self.pending_drafts.lock().await.clear();
+        }
         if switched {
             *self.memory.lock().await = load_memory(root, &saved.profile_key);
             *self.activity.lock().await = load_activity(root, &saved.profile_key);
@@ -227,23 +262,27 @@ mod lifecycle_tests {
             assert!(manager.permit(0, "A").await.is_some());
             manager.guard.lock().await.mark_human_takeover("shared", 2, 0);
             manager.seen_thread_ts.lock().await.insert("shared".into(), 12);
+            cfg.ai_source_key = "A".into();
             cfg.profile_key = "B".into();
-            let saved = manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
+            let saved = manager.replace_config(&dir, cfg.clone(), false, None).await.unwrap();
             assert!(!saved.enabled);
+            assert!(saved.ai_source_key.is_empty());
+            cfg.ai_source_key.clear();
             assert!(manager.require_memory_owner("A").await.is_err());
             assert!(manager.require_memory_owner("").await.is_err());
             assert!(manager.require_memory_owner("B").await.is_ok());
             assert!(manager.permit(0, "A").await.is_none());
             assert!(manager.guard.lock().await.paused_threads(1).is_empty());
             assert!(manager.seen_thread_ts.lock().await.is_empty());
-            manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
+            manager.replace_config(&dir, cfg.clone(), false, None).await.unwrap();
             let ticket = *manager.generation.read().await;
             assert!(manager.permit(ticket, "B").await.is_some());
             assert!(manager.permit(ticket, "A").await.is_none());
             let stop = BotConfig { emergency_stopped: true, ..Default::default() };
-            manager.replace_config(&dir, stop, true).await.unwrap();
+            manager.replace_config(&dir, stop, true, None).await.unwrap();
             assert!(manager.permit(ticket, "B").await.is_none());
-            assert!(manager.replace_config(&dir, cfg, false).await.unwrap().emergency_stopped);
+            assert!(manager.replace_config(&dir, cfg.clone(), false, Some(ticket)).await.is_err());
+            assert!(manager.replace_config(&dir, cfg, false, None).await.unwrap().emergency_stopped);
         });
         let _ = std::fs::remove_dir_all(dir);
     }

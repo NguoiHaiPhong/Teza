@@ -25,6 +25,20 @@ fn require_main_unlocked(window: &WebviewWindow, state: &AppState) -> Result<(),
 }
 
 #[tauri::command]
+pub(crate) async fn bot_ai_service_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    mgr: State<'_, BotManager>,
+) -> Result<super::ai_source::ServiceStatus, String> {
+    require_main_unlocked(&window, &state)?;
+    let cfg = mgr.config.lock().await.clone();
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let service = super::ai_source::resolve(&state, &profiles, &cfg).await;
+    require_main_unlocked(&window, &state)?;
+    Ok(super::ai_source::ServiceStatus::describe(&cfg, service))
+}
+
+#[tauri::command]
 pub(crate) async fn bot_get_status(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -40,7 +54,9 @@ pub(crate) async fn bot_get_status(
     };
     drop(mem);
     let paused_threads = mgr.guard.lock().await.paused_threads(now_ms());
+    let restore_error = mgr.restore_error.lock().await.clone();
     Ok(BotStatusSnapshot {
+        restore_error,
         config: cfg,
         active_debounce_count: mgr.debounce_seq.lock().await.len(),
         in_flight_count: mgr.active_cancels.lock().await.len(),
@@ -60,7 +76,8 @@ pub(crate) async fn bot_save_config(
     config: BotConfig,
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
-    let saved = mgr.replace_config(&state.shared_root, config, false).await?;
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let saved = mgr.apply_config(&state, &profiles, config, false, false).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }
@@ -74,7 +91,8 @@ pub(crate) async fn bot_emergency_stop(
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
     let next = BotConfig { emergency_stopped: stopped, ..Default::default() };
-    let saved = mgr.replace_config(&state.shared_root, next, true).await?;
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let saved = mgr.apply_config(&state, &profiles, next, true, false).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }
@@ -129,7 +147,7 @@ pub(crate) async fn bot_approve_draft(
     let lease = mgr.generation.read().await;
     let ticket = *lease;
     let cfg = mgr.config.lock().await.clone();
-    let draft = {
+    let (draft, lane) = {
         let mut drafts = mgr.pending_drafts.lock().await;
         let pos = drafts
             .iter()
@@ -138,17 +156,34 @@ pub(crate) async fn bot_approve_draft(
         if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != drafts[pos].profile_key {
             return Err("Bot đã dừng hoặc đã chuyển tài khoản.".into());
         }
-        drafts.remove(pos)
+        if drafts[pos].action != "react" {
+            if let Some(ref text) = edited_text {
+                if text.trim().is_empty() {
+                    return Err("Nội dung phản hồi không được để trống.".into());
+                }
+            }
+        }
+        let d = drafts.remove(pos);
+        let lane = mgr
+            .lanes
+            .lock()
+            .await
+            .entry(d.thread_id.clone())
+            .or_default()
+            .clone();
+        (d, lane)
     };
     drop(lease);
     let mut draft = draft;
     if let Some(text) = edited_text {
         draft.reply_text = text;
     }
+    // Serialize with any concurrent turn on the same thread to prevent false human takeover.
+    let _serial = lane.lock().await;
     let result = execute_send_reply(window.app_handle(), ticket, &draft).await;
     if let Err(err) = result {
-        let _lease = mgr.generation.read().await;
-        if mgr.config.lock().await.profile_key == draft.profile_key {
+        let current_gen = mgr.generation.read().await;
+        if *current_gen == ticket && mgr.config.lock().await.profile_key == draft.profile_key {
             let mut drafts = mgr.pending_drafts.lock().await;
             drafts.insert(0, draft);
             drafts.truncate(40);
@@ -350,13 +385,27 @@ pub(crate) async fn bot_seed_from_primary(
     require_main_unlocked(&window, &state)?;
     let lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
-    let plan = mgr.seed_preview.lock().await.take()
+    let plan = mgr
+        .seed_preview
+        .lock()
+        .await
+        .take()
         .ok_or("Hãy xem trước dữ liệu trước khi nạp.")?;
-    mgr.write_memory(&state.shared_root, &key, |mem| {
-        require_main_unlocked(&window, &state)?;
-        *mem = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), mem)?;
-        Ok(())
-    }).await?;
+    let write_res = mgr
+        .write_memory(&state.shared_root, &key, |mem| {
+            require_main_unlocked(&window, &state)?;
+            *mem = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), mem)?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = write_res {
+        // Restore preview if token/epoch was still current and write failed transiently.
+        let mut slot = mgr.seed_preview.lock().await;
+        if slot.is_none() {
+            *slot = Some(plan);
+        }
+        return Err(err);
+    }
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &key);
     Ok(plan.preview.counts)
 }
@@ -384,5 +433,5 @@ pub(crate) async fn bot_test_simulate(
     request: BotSimulateRequest,
 ) -> Result<BotSimulateResult, String> {
     require_main_unlocked(&window, &state)?;
-    run_simulation(&state, &mgr, request).await
+    run_simulation(&state, &mgr, &window.state::<crate::profiles::Profiles>(), request).await
 }

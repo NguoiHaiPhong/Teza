@@ -15,7 +15,9 @@ use super::memory::{
     build_memory_context, now_ms, update_contact_observation, update_topic_observation,
 };
 use super::ocr_helper::extract_ocr_text_from_data_url;
-use super::prompt::{build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role};
+use super::prompt::{
+    bot_session_slug, build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role,
+};
 use super::storage::save_activity;
 use super::types::{
     BotActivityEntry, BotHandoffAlert, BotPendingDraft, BotReplyMode, BotRoleKind,
@@ -26,6 +28,10 @@ use super::BotManager;
 /// Inspect the bot profile's snapshot after a `DIRTY` signal and schedule debounced replies
 /// for any threads with new unread incoming messages.
 pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
+    let state = app.state::<AppState>();
+    if crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked).is_err() {
+        return;
+    }
     let mgr = app.state::<BotManager>();
     let ticket = *mgr.generation.read().await;
     if mgr.permit(ticket, &slot).await.is_none() { return; }
@@ -51,7 +57,7 @@ pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
             ticket, epoch, slot: slot.clone(), thread_id: id.into(),
             thread_title: row["title"].as_str().unwrap_or(id).into(),
             kind: row["kind"].as_str().unwrap_or("direct").into(),
-            after: after.max(latest.saturating_sub((delay.max(1) * 1000) as i64)),
+            after,
             latest,
         };
         schedule(app.clone(), turn, delay);
@@ -121,15 +127,52 @@ struct ParallelPageMsg {
     quote: Option<Value>,
 }
 
-fn incoming_batch<'a>(msgs: &'a [ParallelPageMsg], after: i64, latest: i64, handled: Option<&str>) -> Vec<&'a ParallelPageMsg> {
+fn incoming_batch<'a>(
+    msgs: &'a [ParallelPageMsg],
+    after: i64,
+    latest: i64,
+    handled: Option<&str>,
+    is_group: bool,
+    bot_name: &str,
+) -> Vec<&'a ParallelPageMsg> {
     let Some(last) = msgs.last() else { return Vec::new(); };
     if last.ts != latest { return Vec::new(); }
-    let mut batch: Vec<_> = msgs.iter().rev().take_while(|m| {
+    let mut default_batch: Vec<_> = msgs.iter().rev().take_while(|m| {
         m.ts > after && !m.outgoing && !m.recalled && m.sender_id == last.sender_id
             && handled != Some(m.id.as_str())
     }).collect();
-    batch.reverse();
-    batch
+    default_batch.reverse();
+    if !is_group || bot_name.trim().is_empty() {
+        return default_batch;
+    }
+    let addresses_bot = |m: &ParallelPageMsg| -> bool {
+        message_mentions_bot(&m.text, bot_name)
+            || m.quote
+                .as_ref()
+                .and_then(|q| q.get("sender"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(bot_name))
+    };
+    if default_batch.iter().any(|m| addresses_bot(m)) {
+        return default_batch;
+    }
+    // Preserve an @mention / reply to the Bot in a group debounce window even if
+    // another member posted a brief follow-up ("ok") right after it.
+    let window: Vec<_> = msgs
+        .iter()
+        .rev()
+        .take_while(|m| m.ts > after && !m.outgoing && !m.recalled && handled != Some(m.id.as_str()))
+        .collect();
+    if let Some(addressed) = window.iter().find(|m| addresses_bot(m)) {
+        let sid = &addressed.sender_id;
+        let mut targeted: Vec<_> = window
+            .into_iter()
+            .filter(|m| &m.sender_id == sid)
+            .collect();
+        targeted.reverse();
+        return targeted;
+    }
+    default_batch
 }
 
 async fn process_thread_turn(app: AppHandle, turn: Turn) {
@@ -199,11 +242,24 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         }
     }
 
+    let bot_name_hint = if cfg.bot_name.trim().is_empty() {
+        "Teza Bot"
+    } else {
+        cfg.bot_name.as_str()
+    };
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
-    let new_incoming = incoming_batch(&msgs, after, latest, last_handled_id.as_deref());
+    let new_incoming = incoming_batch(
+        &msgs,
+        after,
+        latest,
+        last_handled_id.as_deref(),
+        kind == "group",
+        bot_name_hint,
+    );
     if new_incoming.is_empty() {
         return;
     }
+    let trigger_tail_id = msgs.last().map(|m| m.id.clone()).unwrap_or_default();
 
     let latest_msg = *new_incoming.last().unwrap();
     if kind == "group" && latest_msg.sender_id.is_empty() { return; }
@@ -219,7 +275,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     mgr.last_handled_msg_id
         .lock()
         .await
-        .insert(thread_id.clone(), latest_msg.id.clone());
+        .insert(thread_id.clone(), trigger_tail_id.clone());
 
     let combined_text: String = new_incoming
         .iter()
@@ -412,16 +468,23 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         cfg.smart_model.as_str()
     };
 
-    let ai_res = invoke_sandboxed_ai(
-        &state,
-        system_prompt,
-        &prompt,
-        preferred,
-        fallback,
-        &format!("bot-turn-{slot}-{thread_id}"),
-        &cancel,
-    )
-    .await;
+    let profiles = app.state::<crate::profiles::Profiles>();
+    let slug = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
+    let ai_res = match super::ai_source::resolve(&state, &profiles, &cfg).await {
+        Ok(service) => {
+            if mgr.permit(ticket, &slot).await.is_none() { return; }
+            invoke_sandboxed_ai(
+                &state,
+                service,
+                system_prompt,
+                &prompt,
+                (preferred, fallback),
+                &slug,
+                &cancel,
+            ).await
+        }
+        Err(error) => Err(error),
+    };
 
     let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
@@ -531,7 +594,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     };
 
     let draft = BotPendingDraft {
-            trigger_id: latest_msg.id.clone(),
+            trigger_id: trigger_tail_id,
             sender_id: sender_id.clone(),
             role_id: role.id.clone(),
             id: format!("draft-{}-{}", now_ms(), thread_id),
@@ -623,6 +686,8 @@ pub(crate) async fn execute_send_reply(
     ticket: u64,
     draft: &BotPendingDraft,
 ) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
     let mgr = app.state::<BotManager>();
     let slot = &draft.profile_key;
     let thread = &draft.thread_id;
@@ -746,14 +811,26 @@ mod tests {
 
     #[test]
     fn only_new_messages_from_the_latest_sender_can_trigger() {
-        let mk = |ts:i64, sender:&str| serde_json::from_value(serde_json::json!({
-            "ts":ts,"id":ts.to_string(),"senderId":sender,"sender":sender,"text":"hi",
-            "type":"chat.text","recalled":false,"outgoing":false
-        })).unwrap();
-        let msgs = vec![mk(4,"a"),mk(5,"b"),mk(6,"b")];
-        assert_eq!(incoming_batch(&msgs,3,6,None).len(),2);
-        assert_eq!(incoming_batch(&msgs,5,6,None).len(),1);
-        assert!(incoming_batch(&msgs,3,6,Some("6")).is_empty());
-        assert!(incoming_batch(&msgs,3,5,None).is_empty());
+        let mk = |ts: i64, sender: &str, text: &str| {
+            serde_json::from_value(serde_json::json!({
+                "ts": ts, "id": ts.to_string(), "senderId": sender, "sender": sender, "text": text,
+                "type": "chat.text", "recalled": false, "outgoing": false
+            }))
+            .unwrap()
+        };
+        let msgs = vec![mk(4, "a", "hi"), mk(5, "b", "hi"), mk(6, "b", "hi")];
+        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ").len(), 2);
+        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ").len(), 1);
+        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ").is_empty());
+        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ").is_empty());
+
+        // Group @mention is preserved even when another member says "ok" right after in the same burst.
+        let group_msgs = vec![
+            mk(10, "user_b", "@Long Vũ báo giá giúp mình"),
+            mk(11, "user_c", "ok"),
+        ];
+        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].sender_id, "user_b");
     }
 }
