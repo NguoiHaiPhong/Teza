@@ -8,7 +8,8 @@ import {
   type BotReplyMode,
   type BotRolePreset,
 } from "../../../infrastructure/ipc/bot";
-import { roleBadgeAccent } from "../domain/botHelpers";
+import { useBotPage } from "./useBotPage";
+import { normalizeFold, roleBadgeAccent } from "../domain/botHelpers";
 
 export function BotRolesTab({
   config,
@@ -27,6 +28,9 @@ export function BotRolesTab({
     () => (draftRole?.handoffKeywords ?? []).join(", "),
   );
   const [threads, setThreads] = useState<BotProfileThreadOption[]>([]);
+  const [query, setQuery] = useState("");
+  const matches = threads.filter(row => normalizeFold(row.title + " " + row.id).includes(normalizeFold(query)));
+  const results = useBotPage(matches, query);
   const [loadingThreads, setLoadingThreads] = useState(false);
 
   const border = "1px solid var(--border-subtle)";
@@ -310,6 +314,10 @@ export function BotRolesTab({
           </button>
         </div>
 
+        <input type="search" value={query} onChange={e => setQuery(e.currentTarget.value)}
+          placeholder="Tìm hội thoại theo tên hoặc mã" aria-label="Tìm hội thoại theo tên hoặc mã"
+          className="w-full rounded-lg px-3 py-2 text-xs" style={{ background: "var(--bg-input)" }} />
+        {results.controls}
         {!config.profileKey ? (
           <p className="py-4 text-center text-xs" style={{ color: "var(--text-secondary)" }}>
             Hãy chọn tài khoản chạy Bot ở tab Tổng quan trước.
@@ -319,8 +327,9 @@ export function BotRolesTab({
             Chưa tải được danh sách hội thoại của tài khoản Bot (đảm bảo tài khoản đã bật kết nối nền).
           </p>
         ) : (
-          <div className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
-            {threads.slice(0, 60).map((th) => {
+          <div key={results.page} className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
+            {!matches.length && <p>Không có hội thoại phù hợp.</p>}
+            {results.items.map((th) => {
               const rule = config.threadRules[th.id];
               const enabled = rule
                 ? rule.enabled

@@ -243,7 +243,7 @@ export function BotStudio({
           ) : activeTab === "roles" ? (
             <BotRolesTab config={status.config} saving={saving} onSaveConfig={handleSaveConfig} />
           ) : activeTab === "memory" ? (
-            <BotMemoryTab onMemoryChanged={() => void reload()} />
+            <BotMemoryTab key={status.config.profileKey} profileKey={status.config.profileKey} onMemoryChanged={() => void reload()} />
           ) : (
             <BotQueueTab
               key={status.config.profileKey}

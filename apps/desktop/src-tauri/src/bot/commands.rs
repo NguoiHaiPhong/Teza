@@ -115,7 +115,6 @@ pub(crate) async fn bot_list_threads_for_profile(
                 ts: r.get("ts").and_then(Value::as_i64).unwrap_or(0),
             })
         })
-        .take(250)
         .collect();
     Ok(out)
 }

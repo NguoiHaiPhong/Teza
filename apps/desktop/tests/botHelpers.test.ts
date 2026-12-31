@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   botActionMeta,
   botCanApprove,
+  matchedMemory,
+  pageWindow,
   filterContactMemories,
   filterTopicMemories,
   formatMinutesLeft,
@@ -72,4 +74,18 @@ test("approval requires the assigned connected profile and a running bot", () =>
   assert.ok(!botCanApprove({...cfg, emergencyStopped: true}, owner));
   assert.ok(!botCanApprove(cfg, {...owner, connected: false}));
   assert.ok(!botCanApprove({...cfg, enabled: false}, owner));
+});
+
+test("thread and source pages expose the whole roster and clamp after filtering", () => {
+  const rows = Array.from({length: 737}, (_, i) => i);
+  const pages = pageWindow(rows, 0).pages;
+  assert.deepEqual(Array.from({length: pages}, (_, i) => pageWindow(rows,i).items).flat(),rows);
+  assert.deepEqual(pageWindow([1],12).items,[1]);
+  assert.deepEqual(pageWindow([],0).items,[]);
+});
+
+test("memory coverage uses exact IDs, and group IDs cannot count as DM contacts", () => {
+  assert.deepEqual(matchedMemory(["x","y","z"], ["x","other"], [
+    {id:"x",kind:"group"}, {id:"y",kind:"direct"}
+  ]), {contacts:1, topics:1});
 });

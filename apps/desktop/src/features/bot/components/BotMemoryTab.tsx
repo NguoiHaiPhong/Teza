@@ -8,13 +8,23 @@ import {
   type BotSeedResult,
   type BotTopicMemory,
 } from "../../../infrastructure/ipc/bot";
-import { filterContactMemories, filterTopicMemories } from "../domain/botHelpers";
+import { useBotPage } from "./useBotPage";
+import { matchedMemory, normalizeFold, filterContactMemories, filterTopicMemories } from "../domain/botHelpers";
 
 export function BotMemoryTab({
+  profileKey,
   onMemoryChanged,
 }: {
+  profileKey: string;
   onMemoryChanged: () => void;
 }) {
+  const [destinations, setDestinations] = useState<{id: string; kind: string}[]>();
+  useEffect(() => {
+    let active = true;
+    if (profileKey) void botIpc.listProfileThreads(profileKey)
+      .then(rows => { if (active) setDestinations(rows); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [profileKey]);
   const [memory, setMemory] = useState<BotMemoryStore>({ contacts: {}, topics: {} });
   const [search, setSearch] = useState("");
   const [subView, setSubView] = useState<"contacts" | "topics" | "seed">("contacts");
@@ -67,12 +77,17 @@ export function BotMemoryTab({
     [memory.topics, search],
   );
   const filteredCandidates = useMemo(() => {
-    const q = seedFilter.trim().toLowerCase();
+    const q = normalizeFold(seedFilter);
     if (!q) return candidates;
     return candidates.filter(
-      (c) => c.title.toLowerCase().includes(q) || c.alias.toLowerCase().includes(q),
+      (c) => normalizeFold([c.title, c.alias, c.threadId].join(" ")).includes(q),
     );
   }, [candidates, seedFilter]);
+
+  const match = destinations && matchedMemory(Object.keys(memory.contacts), Object.keys(memory.topics), destinations);
+  const contactPage = useBotPage(contacts, search);
+  const topicPage = useBotPage(topics, search);
+  const sourcePage = useBotPage(filteredCandidates, seedFilter);
 
   async function runSeed() {
     setSeeding(true);
@@ -146,6 +161,17 @@ export function BotMemoryTab({
         )}
       </div>
 
+      <div className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-sidebar)" }}>
+        {match ? (
+          <>Khớp theo mã ở tài khoản Bot · {match.contacts}/{Object.keys(memory.contacts).length} hồ sơ có hội thoại riêng · {match.topics}/{Object.keys(memory.topics).length} chủ đề có hội thoại tương ứng.</>
+        ) : "Chưa đối chiếu được hội thoại của tài khoản Bot."}
+        <p className="mt-1" style={{ color: "var(--text-secondary)" }}>
+          Người chỉ xuất hiện trong nhóm có thể chưa có hội thoại riêng. Bot không tự ghép theo tên.
+        </p>
+      </div>
+      {subView === "contacts" && contactPage.controls}
+      {subView === "topics" && topicPage.controls}
+
       {/* Subview 1: Contact Style Profiles */}
       {subView === "contacts" && (
         <div className="space-y-2">
@@ -154,7 +180,7 @@ export function BotMemoryTab({
               Chưa có hồ sơ phong cách nào. Bot sẽ tự học dần khi nhắn tin, hoặc bạn bấm tab <strong>Nạp dữ liệu từ nick chính</strong> để cung cấp ngay danh bạ và phong cách giao tiếp!
             </div>
           ) : (
-            contacts.slice(0, 80).map((c) => {
+            contactPage.items.map((c) => {
               const isEditing = editingContact?.senderId === c.senderId;
               return (
                 <div key={c.senderId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
@@ -260,7 +286,7 @@ export function BotMemoryTab({
               Chưa có trí nhớ chủ đề nào. Mỗi chủ đề được khóa chặt theo từng hội thoại (`threadId`), không bao giờ rò rỉ chéo nhóm.
             </div>
           ) : (
-            topics.map((tp) => {
+            topicPage.items.map((tp) => {
               const isEditing = editingTopic?.threadId === tp.threadId;
               return (
                 <div key={tp.threadId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
@@ -382,8 +408,9 @@ export function BotMemoryTab({
               />
             </div>
 
-            <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
-              {filteredCandidates.slice(0, 80).map((c) => (
+            {sourcePage.controls}
+            <div key={sourcePage.page} className="max-h-64 space-y-1 overflow-y-auto pr-1">
+              {sourcePage.items.map((c) => (
                 <div
                   key={c.threadId}
                   className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"

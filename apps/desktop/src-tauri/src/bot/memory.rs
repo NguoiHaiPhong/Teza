@@ -239,7 +239,6 @@ pub(crate) async fn list_primary_seed_candidates(
         let mut out: Vec<BotPrimarySeedCandidate> = threads
             .into_iter()
             .filter(|t| !t.is_hidden && !t.is_archived && t.kind != ThreadKind::Cloud)
-            .take(300)
             .map(|t| BotPrimarySeedCandidate {
                 thread_id: t.id,
                 title: t.title,
