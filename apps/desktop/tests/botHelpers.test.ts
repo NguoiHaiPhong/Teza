@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   botActionMeta,
   botCanApprove,
+  botAiOwner,
+  sameBotService,
   matchedMemory,
   pageWindow,
   filterContactMemories,
@@ -88,4 +90,15 @@ test("memory coverage uses exact IDs, and group IDs cannot count as DM contacts"
   assert.deepEqual(matchedMemory(["x","y","z"], ["x","other"], [
     {id:"x",kind:"group"}, {id:"y",kind:"direct"}
   ]), {contacts:1, topics:1});
+});
+
+test("AI source is explicit and status from an earlier owner or provider is ignored", () => {
+  const shared = { profileKey: "B", aiSourceKey: "A" };
+  const status = { profileKey: "B", sourceKey: "A" };
+  assert.equal(botAiOwner({ profileKey: "B" }), "B");
+  assert.equal(botAiOwner(shared), "A");
+  assert.ok(sameBotService(shared, status));
+  assert.ok(!sameBotService({ ...shared, profileKey: "C" }, status));
+  assert.ok(!sameBotService({ ...shared, aiSourceKey: "" }, status));
+  assert.ok(!sameBotService({ profileKey: "" }, { profileKey: "", sourceKey: "" }));
 });
