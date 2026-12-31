@@ -1,6 +1,8 @@
 //! Narrow, request/response protocol for a single already authenticated profile.
 //! The parent's pipe determines the owner. No session, generic IPC name or DB path
 //! is accepted from the renderer or transferred to the other profile.
+mod download;
+
 use crate::{
     background::{
         emit_reply, read_bounded_line, Headless, PipeLine, Workers, MAX_REPLY_LINE_BYTES,
@@ -166,7 +168,7 @@ fn response_line(id: u64, reply: Reply) -> String {
 
 fn request_timeout(query: &Query) -> Duration {
     match query {
-        Query::SendFile { .. } => Duration::from_secs(300),
+        Query::SendFile { .. } | Query::OpenFile { .. } => Duration::from_secs(300),
         _ => Duration::from_secs(35),
     }
 }
@@ -893,28 +895,6 @@ async fn load_message_audio_data_url(
     Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)))
 }
 
-fn unique_download_path(dir: &Path, filename: &str) -> std::path::PathBuf {
-    let base = dir.join(filename);
-    if !base.exists() {
-        return base;
-    }
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let ext = base.extension().and_then(|e| e.to_str());
-    for i in 1..=200 {
-        let candidate = match ext {
-            Some(e) if !e.is_empty() => dir.join(format!("{stem} ({i}).{e}")),
-            _ => dir.join(format!("{stem} ({i})")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}_{}", std::process::id()))
-}
-
 async fn download_and_open_parallel_file(
     s: &AppState,
     thread: &str,
@@ -963,49 +943,27 @@ async fn download_and_open_parallel_file(
             .unwrap_or("teza_attachment");
         let safe_name =
             crate::file_dialog::sanitize_suggested_filename_preserving_ext(suggested, None);
-        let final_path = unique_download_path(&dest_dir, &safe_name);
-
-        if let Ok(Some(obj)) = vault.lookup_local_by_url(&s.store, url).await {
-            if obj.size_bytes > 0 {
-                let end = obj.size_bytes.saturating_sub(1);
-                let bytes = vault
-                    .read_range(&obj, 0, end)
-                    .await
-                    .map_err(|_| "DOWNLOAD_FAILED")?;
-                tokio::fs::write(&final_path, &bytes)
-                    .await
-                    .map_err(|_| "DOWNLOAD_FAILED")?;
-            } else {
+        let staged = tokio::task::spawn_blocking(move || download::Staged::create(&dest_dir))
+            .await.map_err(|_| "DOWNLOAD_FAILED")?.map_err(|_| "DOWNLOAD_FAILED")?;
+        let size = if let Ok(Some(obj)) = vault.lookup_local_by_url(&s.store, url).await {
+            if obj.size_bytes == 0 {
                 return Err("MEDIA_UNAVAILABLE".into());
             }
+            vault.export_to_path(&obj, &staged.0).await.map_err(|_| "DOWNLOAD_FAILED")?;
+            obj.size_bytes
         } else {
             if msg.is_recalled {
                 return Err("MEDIA_UNAVAILABLE".into());
             }
-            let sess_snapshot = {
-                let sess = s.session.lock().await;
-                sess.clone_shallow()
-            };
-            let tmp_path = dest_dir.join(format!(
-                ".teza-dl-{}-{}.part",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            let res = sess_snapshot
-                .download_media_to_temp_file(url, &tmp_path, |_, _| {})
-                .await;
-            if res.is_err() {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err("DOWNLOAD_FAILED".into());
-            }
-            if tokio::fs::rename(&tmp_path, &final_path).await.is_err() {
-                let _ = tokio::fs::copy(&tmp_path, &final_path).await;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-            }
-        }
+            let sess_snapshot = s.session.lock().await.clone_shallow();
+            sess_snapshot
+                .download_media_to_temp_file(url, &staged.0, |_, _| {})
+                .await
+                .map_err(|_| "DOWNLOAD_FAILED")?
+                .size_bytes
+        };
+        let final_path = tokio::task::spawn_blocking(move || staged.publish(&safe_name, size))
+            .await.map_err(|_| "DOWNLOAD_FAILED")?.map_err(|_| "DOWNLOAD_FAILED")?;
 
         let display_path = crate::file_dialog::normalize_os_display_path(&final_path)
             .to_string_lossy()
@@ -1091,10 +1049,11 @@ pub(crate) async fn parallel_stage_pasted_image(
             }
         }
     }
-    let path = dir.join(format!("paste-{now_ms}.{ext}"));
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|_| "STAGE_FAILED")?;
+    let path = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let staged = download::Staged::create(&dir)?;
+        std::fs::write(&staged.0, &bytes)?;
+        staged.publish(&format!("paste-{now_ms}.{ext}"), bytes.len() as u64)
+    }).await.map_err(|_| "STAGE_FAILED")?.map_err(|_| "STAGE_FAILED")?;
     let canonical = {
         let mut approved = state
             .approved_attachment_paths

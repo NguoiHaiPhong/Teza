@@ -51,6 +51,8 @@ export const ko: Record<TranslationKey, string> = {
   parallelReplyingTo: "답장 대상",
   parallelAttachPhoto: "사진 보내기",
   parallelAttachFile: "파일 보내기",
+  parallelDropDraft: "놓아서 초안에 첨부",
+  parallelConfirmFiles: "파일 보내기",
   parallelSendingFile: "파일 전송 중…",
   parallelFileFailed: "파일 전송에 실패했습니다. 연결을 확인하고 다시 시도하세요.",
   parallelReactHeart: "하트 반응",
