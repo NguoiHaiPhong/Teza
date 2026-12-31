@@ -37,84 +37,77 @@ pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
         return;
     };
 
-    // On first poll after enabling, baseline existing timestamps so historical threads don't fire.
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
+    let started = mgr.activated_at.load(std::sync::atomic::Ordering::Acquire);
+    let delay = mgr.config.lock().await.debounce_secs;
     let mut baseline = mgr.seen_thread_ts.lock().await;
-    if baseline.is_empty() {
-        for r in rows {
-            if let (Some(id), Some(ts)) = (
-                r.get("id").and_then(Value::as_str),
-                r.get("ts").and_then(Value::as_i64),
-            ) {
-                baseline.insert(id.to_string(), ts);
-            }
-        }
-        return;
-    }
-
-    let mut changed: Vec<(String, String, String, i64)> = Vec::new();
-    for r in rows {
-        let Some(tid) = r.get("id").and_then(Value::as_str) else {
+    let mut pending = mgr.debounce_seq.lock().await;
+    for row in rows {
+        let (Some(id),Some(ts)) = (row["id"].as_str(), row["ts"].as_i64()) else { continue };
+        let Some((after, latest)) = advance(&mut baseline, &mut pending, id, ts, started) else {
             continue;
         };
-        let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
-        let prev_ts = baseline.get(tid).copied().unwrap_or(0);
-        if ts > prev_ts {
-            baseline.insert(tid.to_string(), ts);
-            let title = r.get("title").and_then(Value::as_str).unwrap_or(tid).to_string();
-            let kind = r.get("kind").and_then(Value::as_str).unwrap_or("direct").to_string();
-            changed.push((tid.to_string(), title, kind, ts));
-        }
-    }
-    drop(baseline);
-
-    for (tid, title, kind, _) in changed.into_iter().take(6) {
-        schedule_thread_debounce(app.clone(), slot.clone(), ticket, epoch, tid, title, kind).await;
+        let turn = Turn {
+            ticket, epoch, slot: slot.clone(), thread_id: id.into(),
+            thread_title: row["title"].as_str().unwrap_or(id).into(),
+            kind: row["kind"].as_str().unwrap_or("direct").into(),
+            after: after.max(latest.saturating_sub((delay.max(1) * 1000) as i64)),
+            latest,
+        };
+        schedule(app.clone(), turn, delay);
     }
 }
 
-async fn schedule_thread_debounce(
-    app: AppHandle,
-    slot: String,
+// Keep the lower bound of the whole burst. Never acknowledge work by slicing
+// the list of changed rows. Concurrency is capped only when a worker starts.
+fn advance(
+    seen: &mut std::collections::HashMap<String, i64>,
+    pending: &mut std::collections::HashMap<String, (i64, i64)>,
+    id: &str, ts: i64, started: i64,
+) -> Option<(i64, i64)> {
+    let prior = seen.entry(id.into()).or_insert(started.saturating_sub(1));
+    if ts <= *prior { return None; }
+    let span = pending.entry(id.into()).or_insert((*prior, ts));
+    span.1 = ts;
+    *prior = ts;
+    Some(*span)
+}
+
+struct Turn {
     ticket: u64,
+    slot: String,
     epoch: u64,
     thread_id: String,
     thread_title: String,
     kind: String,
-) {
-    let mgr = app.state::<BotManager>();
-    let debounce_secs = mgr.config.lock().await.debounce_secs;
-    let seq = {
-        let mut timers = mgr.debounce_seq.lock().await;
-        let next = timers.get(&thread_id).copied().unwrap_or(0).saturating_add(1);
-        timers.insert(thread_id.clone(), next);
-        next
-    };
+    after: i64,
+    latest: i64,
+}
 
-    let app_run = app.clone();
+fn schedule(app: AppHandle, turn: Turn, delay: u64) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(debounce_secs)).await;
-        let mgr = app_run.state::<BotManager>();
-        let still_latest = {
-            let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-            let mut timers = mgr.debounce_seq.lock().await;
-            if timers.get(&thread_id).copied() == Some(seq) {
-                timers.remove(&thread_id);
-                true
-            } else {
-                false
-            }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let mgr = app.state::<BotManager>();
+        let lane = {
+            let Some(_lease) = mgr.permit(turn.ticket, &turn.slot).await else { return; };
+            mgr.lanes.lock().await.entry(turn.thread_id.clone()).or_default().clone()
         };
-        if !still_latest {
-            return;
+        let _serial = lane.lock().await;
+        let Ok(_slot) = mgr.turn_slots.acquire().await else { return; };
+        {
+            let Some(_lease) = mgr.permit(turn.ticket, &turn.slot).await else { return; };
+            let mut pending = mgr.debounce_seq.lock().await;
+            if pending.get(&turn.thread_id).map(|p| p.1) != Some(turn.latest) { return; }
+            pending.remove(&turn.thread_id);
         }
-        process_thread_turn(app_run, slot, ticket, epoch, thread_id, thread_title, kind).await;
+        process_thread_turn(app.clone(),turn).await;
     });
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ParallelPageMsg {
+    ts: i64,
     id: String,
     outgoing: bool,
     sender: String,
@@ -128,15 +121,19 @@ struct ParallelPageMsg {
     quote: Option<Value>,
 }
 
-async fn process_thread_turn(
-    app: AppHandle,
-    slot: String,
-    ticket: u64,
-    epoch: u64,
-    thread_id: String,
-    thread_title: String,
-    kind: String,
-) {
+fn incoming_batch<'a>(msgs: &'a [ParallelPageMsg], after: i64, latest: i64, handled: Option<&str>) -> Vec<&'a ParallelPageMsg> {
+    let Some(last) = msgs.last() else { return Vec::new(); };
+    if last.ts != latest { return Vec::new(); }
+    let mut batch: Vec<_> = msgs.iter().rev().take_while(|m| {
+        m.ts > after && !m.outgoing && !m.recalled && m.sender_id == last.sender_id
+            && handled != Some(m.id.as_str())
+    }).collect();
+    batch.reverse();
+    batch
+}
+
+async fn process_thread_turn(app: AppHandle, turn: Turn) {
+    let Turn { ticket, epoch, slot, thread_id, thread_title, kind, after, latest } = turn;
     let started = Instant::now();
     let mgr = app.state::<BotManager>();
     let state = app.state::<AppState>();
@@ -203,22 +200,22 @@ async fn process_thread_turn(
     }
 
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
-    let mut new_incoming: Vec<&ParallelPageMsg> = Vec::new();
-    for m in msgs.iter().rev() {
-        if m.outgoing || m.recalled {
-            break;
-        }
-        if last_handled_id.as_deref() == Some(m.id.as_str()) {
-            break;
-        }
-        new_incoming.push(m);
-    }
-    new_incoming.reverse();
+    let new_incoming = incoming_batch(&msgs, after, latest, last_handled_id.as_deref());
     if new_incoming.is_empty() {
         return;
     }
 
     let latest_msg = *new_incoming.last().unwrap();
+    if kind == "group" && latest_msg.sender_id.is_empty() { return; }
+    if msgs.iter().rev().take_while(|m| m.ts > after)
+        .any(|m| m.outgoing && !m.recalled) {
+        let mut guard = mgr.guard.lock().await;
+        if msgs.iter().rev().take_while(|m| m.ts > after)
+            .any(|m| m.outgoing && !m.recalled && !guard.is_bot_sent_id(&m.id)) {
+            guard.mark_human_takeover(&thread_id, cfg.human_takeover_mins, now);
+            return;
+        }
+    }
     mgr.last_handled_msg_id
         .lock()
         .await
@@ -285,6 +282,10 @@ async fn process_thread_turn(
         .get(&thread_id)
         .map(|r| r.custom_note.clone())
         .unwrap_or_default();
+
+    let msgs: Vec<_> = msgs.iter().filter(|m| {
+        !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
+    }).collect();
 
     // Update heuristic contact style passively on every accepted incoming batch.
     {
@@ -749,5 +750,35 @@ impl BotManager {
         }
         let _ = app.emit_to("main", "teza://bot-handoff", &alert);
         let _ = app.emit_to("main", "teza://bot-status", "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn start_and_burst_keep_new_events_and_queue_every_thread() {
+        let mut seen = Default::default();
+        let mut pending = Default::default();
+        assert_eq!(advance(&mut seen,&mut pending,"0",98,100),None);
+        for i in 0..8 {
+            assert_eq!(advance(&mut seen,&mut pending,&i.to_string(),101,100),Some((99,101)));
+        }
+        assert_eq!(pending.len(),8);
+        assert_eq!(advance(&mut seen,&mut pending,"0",101,100),None);
+        assert_eq!(advance(&mut seen,&mut pending,"0",105,100),Some((99,105)));
+    }
+
+    #[test]
+    fn only_new_messages_from_the_latest_sender_can_trigger() {
+        let mk = |ts:i64, sender:&str| serde_json::from_value(serde_json::json!({
+            "ts":ts,"id":ts.to_string(),"senderId":sender,"sender":sender,"text":"hi",
+            "type":"chat.text","recalled":false,"outgoing":false
+        })).unwrap();
+        let msgs = vec![mk(4,"a"),mk(5,"b"),mk(6,"b")];
+        assert_eq!(incoming_batch(&msgs,3,6,None).len(),2);
+        assert_eq!(incoming_batch(&msgs,5,6,None).len(),1);
+        assert!(incoming_batch(&msgs,3,6,Some("6")).is_empty());
+        assert!(incoming_batch(&msgs,3,5,None).is_empty());
     }
 }

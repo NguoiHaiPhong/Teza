@@ -32,9 +32,12 @@ pub(crate) struct BotManager {
     pub(crate) pending_drafts: Mutex<Vec<BotPendingDraft>>,
     pub(crate) handoffs: Mutex<Vec<BotHandoffAlert>>,
     pub(crate) activity: Mutex<Vec<BotActivityEntry>>,
+    pub(crate) activated_at: std::sync::atomic::AtomicI64,
+    pub(crate) turn_slots: tokio::sync::Semaphore,
+    pub(crate) lanes: Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>,
     pub(crate) seen_thread_ts: Mutex<HashMap<String, i64>>,
     pub(crate) last_handled_msg_id: Mutex<HashMap<String, String>>,
-    pub(crate) debounce_seq: Mutex<HashMap<String, u64>>,
+    pub(crate) debounce_seq: Mutex<HashMap<String, (i64, i64)>>,
     pub(crate) active_cancels: Mutex<HashMap<String, AiCancelToken>>,
 }
 
@@ -51,6 +54,9 @@ impl BotManager {
             pending_drafts: Mutex::new(Vec::new()),
             handoffs: Mutex::new(Vec::new()),
             activity: Mutex::new(act),
+            activated_at: std::sync::atomic::AtomicI64::new(memory::now_ms()),
+            turn_slots: tokio::sync::Semaphore::new(4),
+            lanes: Mutex::new(HashMap::new()),
             seen_thread_ts: Mutex::new(HashMap::new()),
             last_handled_msg_id: Mutex::new(HashMap::new()),
             debounce_seq: Mutex::new(HashMap::new()),
@@ -104,7 +110,9 @@ impl BotManager {
             self.handoffs.lock().await.clear();
             self.pending_drafts.lock().await.clear();
         }
+        self.activated_at.store(memory::now_ms(), std::sync::atomic::Ordering::Release);
         self.seen_thread_ts.lock().await.clear();
+        self.lanes.lock().await.clear();
         self.last_handled_msg_id.lock().await.clear();
         *cfg = saved.clone();
         Ok(saved)
