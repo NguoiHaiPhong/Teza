@@ -35,7 +35,17 @@ export interface BotThreadRule {
   customNote: string;
 }
 
+export interface BotAiService {
+  profileKey: string;
+  sourceKey: string;
+  backend: string | null;
+  model: string | null;
+  error: string | null;
+}
+
 export interface BotConfig {
+  aiSourceKey: string;
+  webSearchEnabled: boolean;
   enabled: boolean;
   emergencyStopped: boolean;
   profileKey: string;
@@ -92,6 +102,9 @@ export interface BotMemoryStore {
 }
 
 export interface BotPendingDraft {
+  triggerId: string;
+  senderId: string;
+  roleId: string;
   id: string;
   profileKey: string;
   epoch: number;
@@ -141,6 +154,7 @@ export interface BotPausedThread {
 }
 
 export interface BotStatusSnapshot {
+  restoreError: string | null;
   config: BotConfig;
   activeDebounceCount: number;
   inFlightCount: number;
@@ -171,6 +185,13 @@ export interface BotSeedFromPrimaryRequest {
   importContactDirectory: boolean;
   styleThreadIds: string[];
   topicThreadIds: string[];
+}
+
+export interface BotSeedPreview {
+  token: string;
+  contacts: BotContactProfile[];
+  topics: BotTopicMemory[];
+  counts: BotSeedResult;
 }
 
 export interface BotSeedResult {
@@ -205,6 +226,7 @@ export interface BotSimulateResult {
 
 export const botIpc = {
   available: isTauri,
+  aiService: (): Promise<BotAiService> => invoke("bot_ai_service_status"),
   getStatus: (): Promise<BotStatusSnapshot> => invoke("bot_get_status"),
   saveConfig: (config: BotConfig): Promise<BotConfig> => invoke("bot_save_config", { config }),
   emergencyStop: (stopped: boolean): Promise<BotConfig> =>
@@ -218,19 +240,21 @@ export const botIpc = {
     invoke("bot_resolve_handoff", { handoffId }),
   clearHumanTakeover: (threadId: string): Promise<void> =>
     invoke("bot_clear_human_takeover", { threadId }),
-  listMemory: (): Promise<BotMemoryStore> => invoke("bot_list_memory"),
-  upsertContactMemory: (profile: BotContactProfile): Promise<BotContactProfile> =>
-    invoke("bot_upsert_contact_memory", { profile }),
-  deleteContactMemory: (senderId: string): Promise<void> =>
-    invoke("bot_delete_contact_memory", { senderId }),
-  upsertTopicMemory: (topic: BotTopicMemory): Promise<BotTopicMemory> =>
-    invoke("bot_upsert_topic_memory", { topic }),
-  deleteTopicMemory: (threadId: string): Promise<void> =>
-    invoke("bot_delete_topic_memory", { threadId }),
+  listMemory: (profileKey: string): Promise<BotMemoryStore> => invoke("bot_list_memory", { profileKey }),
+  upsertContactMemory: (profileKey: string, profile: BotContactProfile): Promise<BotContactProfile> =>
+    invoke("bot_upsert_contact_memory", { profileKey, profile }),
+  deleteContactMemory: (profileKey: string, senderId: string): Promise<void> =>
+    invoke("bot_delete_contact_memory", { profileKey, senderId }),
+  upsertTopicMemory: (profileKey: string, topic: BotTopicMemory): Promise<BotTopicMemory> =>
+    invoke("bot_upsert_topic_memory", { profileKey, topic }),
+  deleteTopicMemory: (profileKey: string, threadId: string): Promise<void> =>
+    invoke("bot_delete_topic_memory", { profileKey, threadId }),
   listPrimarySeedSources: (): Promise<BotPrimarySeedCandidate[]> =>
     invoke("bot_list_primary_seed_sources"),
-  seedFromPrimary: (request: BotSeedFromPrimaryRequest): Promise<BotSeedResult> =>
-    invoke("bot_seed_from_primary", { request }),
+  previewSeed: (profileKey: string, request: BotSeedFromPrimaryRequest): Promise<BotSeedPreview> =>
+    invoke("bot_preview_seed", { profileKey, request }),
+  seedFromPrimary: (token: string): Promise<BotSeedResult> =>
+    invoke("bot_seed_from_primary", { token }),
   pickKnowledgeDir: (): Promise<string | null> => invoke("bot_pick_knowledge_dir"),
   testSimulate: (request: BotSimulateRequest): Promise<BotSimulateResult> =>
     invoke("bot_test_simulate", { request }),

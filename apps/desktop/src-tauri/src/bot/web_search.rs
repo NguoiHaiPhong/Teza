@@ -154,11 +154,12 @@ pub(crate) fn parse_ddg_html(html: &str, max_hits: usize) -> Vec<WebSearchHit> {
             .and_then(|sp| {
                 let s2 = &block[sp..];
                 let gt = s2.find('>')?;
-                let end = s2[gt + 1..]
+                let body = &s2[gt + 1..];
+                let end = body
                     .find("</a>")
-                    .or_else(|| s2[gt + 1..].find("</div>"))
-                    .unwrap_or(s2.len().saturating_sub(gt + 1).min(400));
-                Some(strip_tags(&s2[gt + 1..gt + 1 + end]))
+                    .or_else(|| body.find("</div>"))
+                    .unwrap_or_else(|| floor_char_boundary(body, body.len().min(400)));
+                Some(strip_tags(&body[..end]))
             })
             .unwrap_or_default();
 
@@ -174,9 +175,29 @@ pub(crate) fn parse_ddg_html(html: &str, max_hits: usize) -> Vec<WebSearchHit> {
     hits
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 fn extract_attr_before(full: &str, pos: usize, attr: &str) -> Option<String> {
-    let start = pos.saturating_sub(240);
-    let prefix = &full[start..pos];
+    let start = ceil_char_boundary(full, pos.saturating_sub(240));
+    let end_pos = floor_char_boundary(full, pos);
+    if start >= end_pos {
+        return None;
+    }
+    let prefix = &full[start..end_pos];
     let idx = prefix.rfind(attr)?;
     let rest = &prefix[idx + attr.len()..];
     let end = rest.find('"')?;
@@ -184,7 +205,7 @@ fn extract_attr_before(full: &str, pos: usize, attr: &str) -> Option<String> {
 }
 
 fn extract_attr_after(slice: &str, attr: &str) -> Option<String> {
-    let head = &slice[..slice.len().min(300)];
+    let head = &slice[..floor_char_boundary(slice, 300)];
     let idx = head.find(attr)?;
     let rest = &head[idx + attr.len()..];
     let end = rest.find('"')?;
@@ -240,5 +261,13 @@ mod tests {
         assert_eq!(hits[0].title, "Giá vàng & tin mới");
         assert_eq!(hits[0].url, "https://example.com/gold");
         assert!(hits[0].snippet.contains("tăng nhẹ"));
+
+        // Dense multi-byte Vietnamese UTF-8 crossing 240/300/400 byte boundaries must never panic.
+        let vi_pad = "Tiếng Việt có dấu rất nhiều ký tự đặc biệt ữ ệ ộ ặ ".repeat(12);
+        let vi_html = format!(
+            "{vi_pad}<a href=\"https://vnexpress.net/gia\" class=\"result__a\">Giá vàng hôm nay</a><div class=\"result__snippet\">{vi_pad}"
+        );
+        let vi_hits = parse_ddg_html(&vi_html, 4);
+        assert_eq!(vi_hits.len(), 1);
     }
 }
