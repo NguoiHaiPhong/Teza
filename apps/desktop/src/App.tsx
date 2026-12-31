@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Lock, RefreshCw } from "lucide-react";
 import { AppTitlebar } from "./components/AppTitlebar";
 import { QrLoginModal } from "./components/QrLoginModal";
@@ -295,6 +295,11 @@ export default function App({
     account.myProfile?.uid,
     layoutState.hasBlockingOverlayRef,
   );
+  useEffect(() => {
+    if (aiChatOpen && parallel.target) {
+      parallel.close();
+    }
+  }, [aiChatOpen, parallel.target, parallel.close]);
   const profilesState = useProfiles({
     enabled: authed && !isPopoutMode && !lockState.isLocked,
     activeOpen: Boolean(parallel.target),
@@ -801,6 +806,11 @@ export default function App({
           {...parallel}
           target={parallel.target}
           profilesState={profilesState}
+          aiSettingsOpen={preferences.settingsOpen}
+          onOpenAiSettings={() => {
+            preferences.setSettingsInitialTab("ai");
+            setSettingsOpen(true);
+          }}
           recallMode={preferences.recalledDisplayMode}
           onViewStateChange={setParallelView}
           onOpenMainThread={(tid) => {
