@@ -34,14 +34,34 @@ impl GuardState {
     pub fn reserve_delivery(&mut self, cfg: &BotConfig, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
         if self.is_human_takeover_active(thread_id, now_ms) { return Err("human_takeover"); }
         self.check_rate_limit(cfg, thread_id, now_ms)?;
+        self.record_reservation(thread_id, now_ms);
+        Ok(())
+    }
+
+    /// A burst shares one turn interval, but every actual send consumes one
+    /// message in both hourly windows. Other threads may send during a pause.
+    pub fn reserve_bubble(
+        &mut self,
+        cfg: &BotConfig,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), &'static str> {
+        if self.is_human_takeover_active(thread_id, now_ms) {
+            return Err("human_takeover");
+        }
+        self.prune_old(now_ms);
+        self.remaining_messages(cfg, thread_id)?;
+        self.record_reservation(thread_id, now_ms);
+        Ok(())
+    }
+
+    fn record_reservation(&mut self, thread_id: &str, now_ms: i64) {
         self.last_reply_ts.insert(thread_id.to_string(), now_ms);
         self.global_reply_ts.push_back(now_ms);
         self.thread_reply_ts
             .entry(thread_id.to_string())
             .or_default()
             .push_back(now_ms);
-
-        Ok(())
     }
 
     pub fn record_bot_sent(&mut self, thread_id: &str, msg_id: Option<&str>, text: &str, now_ms: i64) {
@@ -111,6 +131,15 @@ impl GuardState {
                 return Err("min_interval");
             }
         }
+        self.remaining_messages(cfg, thread_id).map(|_| ())
+    }
+
+    /// Call under the guard lock immediately after pruning or reserving.
+    pub fn remaining_messages(
+        &self,
+        cfg: &BotConfig,
+        thread_id: &str,
+    ) -> Result<usize, &'static str> {
         if self.global_reply_ts.len() >= cfg.max_replies_per_hour_global as usize {
             return Err("global_hourly_cap");
         }
@@ -122,7 +151,10 @@ impl GuardState {
         if thread_count >= cfg.max_replies_per_hour_per_thread as usize {
             return Err("thread_hourly_cap");
         }
-        Ok(())
+        Ok(
+            (cfg.max_replies_per_hour_global as usize - self.global_reply_ts.len())
+                .min(cfg.max_replies_per_hour_per_thread as usize - thread_count),
+        )
     }
 
     pub fn is_suspected_bot_loop(&self, thread_id: &str, incoming_text: &str, now_ms: i64) -> bool {
@@ -388,6 +420,41 @@ pub(crate) fn scrub_web_query(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_bubble_spends_both_quotas_and_resets_the_next_turn_interval() {
+        let cfg = BotConfig {
+            max_replies_per_hour_per_thread: 2,
+            max_replies_per_hour_global: 3,
+            min_interval_secs_per_thread: 8,
+            ..Default::default()
+        };
+        let mut guard = GuardState::default();
+        guard.reserve_delivery(&cfg, "a", 1_000).unwrap();
+        assert_eq!(guard.remaining_messages(&cfg, "a"), Ok(1));
+        guard.reserve_bubble(&cfg, "a", 2_000).unwrap();
+        assert_eq!(
+            guard.reserve_delivery(&cfg, "a", 9_000),
+            Err("min_interval")
+        );
+        assert_eq!(
+            guard.reserve_bubble(&cfg, "a", 10_000),
+            Err("thread_hourly_cap")
+        );
+        guard.reserve_delivery(&cfg, "b", 11_000).unwrap();
+        assert_eq!(
+            guard.reserve_bubble(&cfg, "b", 12_000),
+            Err("global_hourly_cap")
+        );
+        guard
+            .reserve_delivery(&cfg, "a", ONE_HOUR_MS + 20_000)
+            .unwrap();
+        guard.mark_human_takeover("a", 1, ONE_HOUR_MS + 21_000);
+        assert_eq!(
+            guard.reserve_bubble(&cfg, "a", ONE_HOUR_MS + 22_000),
+            Err("human_takeover")
+        );
+    }
+
     use super::*;
 
     #[test]

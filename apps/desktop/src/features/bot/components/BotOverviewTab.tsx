@@ -674,7 +674,7 @@ export function BotOverviewTab({
               </label>
 
               <label className="space-y-1">
-                <span style={{ color: "var(--text-secondary)" }}>Giới hạn tin/giờ mỗi nhóm</span>
+                <span style={{ color: "var(--text-secondary)" }}>Giới hạn tin/giờ mỗi hội thoại</span>
                 <input
                   type="number"
                   min={1}
@@ -692,7 +692,7 @@ export function BotOverviewTab({
               </label>
 
               <label className="space-y-1">
-                <span style={{ color: "var(--text-secondary)" }}>Khoảng cách tối thiểu (giây)</span>
+                <span style={{ color: "var(--text-secondary)" }}>Khoảng cách giữa các lượt trả lời (giây)</span>
                 <input
                   type="number"
                   min={2}
