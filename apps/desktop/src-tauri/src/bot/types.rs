@@ -297,6 +297,9 @@ pub(crate) struct BotMemoryStore {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BotPendingDraft {
     pub trigger_id: String,
+    /// Last message observed at draft creation. Kept in memory for stale checks only.
+    #[serde(skip)]
+    pub observed_tail_id: String,
     pub sender_id: String,
     pub role_id: String,
     pub id: String,
