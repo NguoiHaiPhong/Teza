@@ -335,6 +335,7 @@ pub fn run() {
             profiles::profiles_reorder,
             ui_prefs::profiles_ui_prefs_get,
             ui_prefs::profiles_ui_prefs_set,
+            bot::commands::bot_ai_service_status,
             bot::commands::bot_get_status,
             bot::commands::bot_save_config,
             bot::commands::bot_emergency_stop,
@@ -349,6 +350,7 @@ pub fn run() {
             bot::commands::bot_upsert_topic_memory,
             bot::commands::bot_delete_topic_memory,
             bot::commands::bot_list_primary_seed_sources,
+            bot::commands::bot_preview_seed,
             bot::commands::bot_seed_from_primary,
             bot::commands::bot_pick_knowledge_dir,
             bot::commands::bot_test_simulate,
@@ -813,6 +815,7 @@ pub fn run() {
                 return Ok(());
             }
             app.state::<background::Workers>().start(app.handle(), &app.state::<profiles::Profiles>());
+            bot::preflight::restore(app.handle());
             {
                 use tauri::Listener;
                 let app_bot = app.handle().clone();

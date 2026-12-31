@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { BotAiSource, useBotAiService } from "./BotAiSource";
 import {
   Bot,
   Loader2,
@@ -15,6 +16,7 @@ import {
   type BotStatusSnapshot,
 } from "../../../infrastructure/ipc/bot";
 import type { ProfileRow } from "../../../infrastructure/ipc/profiles";
+import { botActionMeta, formatMinutesLeft } from "../domain/botHelpers";
 
 export function BotOverviewTab({
   config,
@@ -23,16 +25,41 @@ export function BotOverviewTab({
   saving,
   onSaveConfig,
   onToggleEmergency,
+  checkingAi,
   onClearTakeover,
+  aiSettingsOpen,
+  onOpenAiSettings,
 }: {
+  aiSettingsOpen: boolean;
+  onOpenAiSettings: () => void;
   config: BotConfig;
   status: BotStatusSnapshot;
   profiles: ProfileRow[];
   saving: boolean;
-  onSaveConfig: (next: BotConfig) => Promise<void>;
-  onToggleEmergency: (stopped: boolean) => Promise<void>;
+  checkingAi: boolean;
+  onSaveConfig: (next: BotConfig) => Promise<boolean>;
+  onToggleEmergency: (stopped: boolean) => Promise<boolean>;
   onClearTakeover: (threadId: string) => Promise<void>;
 }) {
+  // Buffer text & numeric inputs locally so typing spaces ("Long Vũ") or clearing digits
+  // never triggers mid-keystroke trim/clamping or cancels live Bot turns.
+  const [botNameDraft, setBotNameDraft] = useState(config.botName);
+  const [fastModelDraft, setFastModelDraft] = useState(config.fastModel);
+  const [smartModelDraft, setSmartModelDraft] = useState(config.smartModel);
+  const [debounceDraft, setDebounceDraft] = useState(String(config.debounceSecs));
+  const [takeoverDraft, setTakeoverDraft] = useState(String(config.humanTakeoverMins));
+  const [maxHourDraft, setMaxHourDraft] = useState(String(config.maxRepliesPerHourPerThread));
+  const [minIntervalDraft, setMinIntervalDraft] = useState(String(config.minIntervalSecsPerThread));
+  const [takeoverError, setTakeoverError] = useState("");
+
+  useEffect(() => { setBotNameDraft(config.botName); }, [config.botName]);
+  useEffect(() => { setFastModelDraft(config.fastModel); }, [config.fastModel]);
+  useEffect(() => { setSmartModelDraft(config.smartModel); }, [config.smartModel]);
+  useEffect(() => { setDebounceDraft(String(config.debounceSecs)); }, [config.debounceSecs]);
+  useEffect(() => { setTakeoverDraft(String(config.humanTakeoverMins)); }, [config.humanTakeoverMins]);
+  useEffect(() => { setMaxHourDraft(String(config.maxRepliesPerHourPerThread)); }, [config.maxRepliesPerHourPerThread]);
+  useEffect(() => { setMinIntervalDraft(String(config.minIntervalSecsPerThread)); }, [config.minIntervalSecsPerThread]);
+
   const [simRoleId, setSimRoleId] = useState(config.roles[0]?.id || "sales_cskh");
   const [simSender, setSimSender] = useState("Khách hàng A");
   const [simMessage, setSimMessage] = useState("");
@@ -42,8 +69,38 @@ export function BotOverviewTab({
   const [simResult, setSimResult] = useState<BotSimulateResult | null>(null);
 
   const border = "1px solid var(--border-subtle)";
+  const { service: aiService, retry: retryAiService } = useBotAiService(config, aiSettingsOpen);
   const selectedProfile = profiles.find((p) => p.key === config.profileKey);
   const primaryProfile = profiles.find((p) => p.active);
+  const locked = saving || checkingAi;
+
+  function commitTextField(
+    field: "botName" | "fastModel" | "smartModel",
+    raw: string,
+  ) {
+    const trimmed = raw.trim();
+    if (trimmed === config[field]) return;
+    void onSaveConfig({ ...config, [field]: trimmed });
+  }
+
+  function commitNumberField(
+    field:
+      | "debounceSecs"
+      | "humanTakeoverMins"
+      | "maxRepliesPerHourPerThread"
+      | "minIntervalSecsPerThread",
+    raw: string,
+    min: number,
+    max: number,
+    fallback: number,
+    reset: (v: string) => void,
+  ) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    const next = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+    reset(String(next));
+    if (next === config[field]) return;
+    void onSaveConfig({ ...config, [field]: next });
+  }
 
   async function runSim() {
     if (!simMessage.trim() || simBusy) return;
@@ -66,6 +123,16 @@ export function BotOverviewTab({
     }
   }
 
+  const toggleDisabled =
+    locked ||
+    !config.profileKey ||
+    (!config.enabled && (config.emergencyStopped || !aiService || Boolean(aiService.error)));
+  const toggleTitle = !config.enabled && config.emergencyStopped
+    ? "Hãy bấm Tiếp tục ở nút Dừng khẩn cấp trước khi bật lại Bot."
+    : undefined;
+  const masterRunning = config.enabled && !config.emergencyStopped;
+  const simActionMeta = simResult ? botActionMeta(simResult.action, "sent") : null;
+
   return (
     <div className="space-y-5">
       {/* Master activation & assigned profile card */}
@@ -78,20 +145,18 @@ export function BotOverviewTab({
             <span
               className="grid h-10 w-10 place-items-center rounded-xl"
               style={{
-                background: config.enabled && !config.emergencyStopped
-                  ? "rgba(34,197,94,0.16)"
-                  : "var(--bg-sidebar)",
-                color: config.enabled && !config.emergencyStopped ? "#22c55e" : "var(--text-secondary)",
+                background: masterRunning ? "rgba(34,197,94,0.16)" : "var(--bg-sidebar)",
+                color: masterRunning ? "#22c55e" : "var(--text-secondary)",
               }}
             >
               <Bot size={20} />
             </span>
             <div>
               <h2 className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-                Kích hoạt Tài khoản Bot đa năng (agy)
+                Tài khoản Bot
               </h2>
               <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                Chạy hoàn toàn trên hộp cát cô lập (khóa công cụ hệ thống Windows, chống rò rỉ chéo nhóm).
+                Bot có thể gửi ngữ cảnh hội thoại, tài liệu và chữ đọc từ ảnh đến dịch vụ AI đã chọn, kể cả ở chế độ chờ duyệt.
               </p>
             </div>
           </div>
@@ -100,31 +165,57 @@ export function BotOverviewTab({
             <button
               type="button"
               data-testid="bot-master-toggle"
-              disabled={saving || !config.profileKey}
+              disabled={toggleDisabled}
+              title={toggleTitle}
               onClick={() => void onSaveConfig({ ...config, enabled: !config.enabled })}
               className="rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-45"
               style={{
-                background: config.enabled ? "#22c55e" : "var(--accent)",
-                color: config.enabled ? "#ffffff" : "var(--text-on-accent)",
+                background: masterRunning
+                  ? "#22c55e"
+                  : config.enabled && config.emergencyStopped
+                    ? "var(--bg-sidebar)"
+                    : "var(--accent)",
+                color: masterRunning
+                  ? "#ffffff"
+                  : config.enabled && config.emergencyStopped
+                    ? "var(--text-primary)"
+                    : "var(--text-on-accent)",
+                border: config.enabled && config.emergencyStopped ? border : undefined,
               }}
             >
-              {config.enabled ? "Đang bật Bot · Tắt" : "Bật Bot tự động"}
+              {checkingAi
+                ? "Đang kiểm tra AI…"
+                : config.enabled && config.emergencyStopped
+                  ? "Tắt cấu hình Bot"
+                  : config.enabled
+                    ? "Đang bật Bot · Tắt"
+                    : "Kiểm tra AI và bật Bot"}
             </button>
 
             <button
               type="button"
               data-testid="bot-emergency-stop"
-              disabled={saving}
-              onClick={() => void onToggleEmergency(!config.emergencyStopped)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition"
+              disabled={saving && !checkingAi}
+              onClick={() => void onToggleEmergency(checkingAi || !config.emergencyStopped)}
+              className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-45"
               style={
                 config.emergencyStopped
                   ? { background: "#dc2626", color: "#ffffff" }
-                  : { background: "var(--danger-bg)", color: "var(--danger-text)", border: "1px solid rgba(239,68,68,0.35)" }
+                  : {
+                      background: "var(--danger-bg)",
+                      color: "var(--danger-text)",
+                      border: "1px solid rgba(239,68,68,0.35)",
+                    }
               }
             >
               <ShieldAlert size={14} />
-              <span>{config.emergencyStopped ? "Đang dừng khẩn · Tiếp tục" : "Dừng khẩn cấp"}</span>
+              <span>
+                {checkingAi
+                  ? "Hủy kiểm tra và dừng"
+                  : config.emergencyStopped
+                    ? "Đang dừng khẩn cấp · Tiếp tục"
+                    : "Dừng khẩn cấp"}
+              </span>
             </button>
           </div>
         </div>
@@ -137,6 +228,7 @@ export function BotOverviewTab({
             <select
               data-testid="bot-profile-select"
               value={config.profileKey}
+              disabled={locked}
               onChange={(e) => {
                 const key = e.currentTarget.value;
                 const row = profiles.find((p) => p.key === key);
@@ -146,13 +238,25 @@ export function BotOverviewTab({
                   botName: row?.name || config.botName,
                 });
               }}
-              className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+              className="w-full rounded-xl px-3 py-2 text-xs outline-none disabled:opacity-55"
               style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
             >
               <option value="">— Chọn tài khoản chạy Bot —</option>
+              {config.profileKey && !selectedProfile && (
+                <option disabled value={config.profileKey}>
+                  Tài khoản không còn trong danh sách ({config.profileKey})
+                </option>
+              )}
               {profiles.map((p) => (
                 <option key={p.key} value={p.key}>
-                  {p.name || p.key} {p.active ? "(Nick chính)" : p.connected ? "(Nền · Trực tuyến)" : "(Nền · Chưa kết nối)"}
+                  {p.name || p.key}{" "}
+                  {!p.signedIn
+                    ? "(Đã đăng xuất)"
+                    : p.active
+                      ? "(Nick chính)"
+                      : p.connected
+                        ? "(Nền · Trực tuyến)"
+                        : "(Nền · Chưa kết nối)"}
                 </option>
               ))}
             </select>
@@ -174,14 +278,40 @@ export function BotOverviewTab({
             </span>
             <input
               type="text"
-              value={config.botName}
-              onChange={(e) => void onSaveConfig({ ...config, botName: e.currentTarget.value })}
+              data-testid="bot-name-input"
+              disabled={locked}
+              value={botNameDraft}
+              onChange={(e) => setBotNameDraft(e.currentTarget.value)}
+              onBlur={() => commitTextField("botName", botNameDraft)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                }
+              }}
               placeholder="VD: Long Vũ, Trợ lý Shop..."
-              className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+              className="w-full rounded-xl px-3 py-2 text-xs outline-none disabled:opacity-55"
               style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
             />
           </label>
         </div>
+
+        <BotAiSource
+          config={config}
+          service={aiService}
+          onRetryService={retryAiService}
+          profiles={profiles}
+          saving={locked}
+          onSaveConfig={onSaveConfig}
+          onOpenAiSettings={onOpenAiSettings}
+        />
+
+        {config.profileKey && (
+          <p role="status" className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            {checkingAi
+              ? "Đang chờ phản hồi từ AI. Bot chưa gửi tin nhắn."
+              : "Khi bật hoặc tiếp tục, Teza gửi một yêu cầu thử cho mỗi mô hình được chọn. Kiểm tra dùng hạn mức AI và không gửi nội dung hội thoại."}
+          </p>
+        )}
       </div>
 
       {/* Default routing & Safety Guardrails */}
@@ -189,20 +319,21 @@ export function BotOverviewTab({
         <div className="rounded-2xl p-4 space-y-3" style={{ background: "var(--bg-surface)", border }}>
           <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
             <Sparkles size={14} style={{ color: "var(--accent)" }} />
-            Mặc định theo loại hội thoại & Phân tầng Model agy
+            Mặc định theo loại hội thoại & Phân tầng mô hình AI
           </h3>
 
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <label className="space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Tin nhắn riêng (DM)</span>
               <select
+                disabled={locked}
                 value={config.defaultDmEnabled ? config.defaultDmMode : "off"}
                 onChange={(e) => {
                   const v = e.currentTarget.value;
                   if (v === "off") void onSaveConfig({ ...config, defaultDmEnabled: false });
                   else void onSaveConfig({ ...config, defaultDmEnabled: true, defaultDmMode: v as "auto" | "copilot" });
                 }}
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               >
                 <option value="copilot">Chờ duyệt (Co-pilot)</option>
@@ -214,9 +345,10 @@ export function BotOverviewTab({
             <label className="space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Vai trò mặc định DM</span>
               <select
+                disabled={locked}
                 value={config.defaultDmRoleId}
                 onChange={(e) => void onSaveConfig({ ...config, defaultDmRoleId: e.currentTarget.value })}
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               >
                 {config.roles.map((r) => (
@@ -228,6 +360,7 @@ export function BotOverviewTab({
             <label className="space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Kích hoạt trong Nhóm</span>
               <select
+                disabled={locked}
                 value={config.defaultGroupTrigger}
                 onChange={(e) =>
                   void onSaveConfig({
@@ -235,7 +368,7 @@ export function BotOverviewTab({
                     defaultGroupTrigger: e.currentTarget.value as BotConfig["defaultGroupTrigger"],
                   })
                 }
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               >
                 <option value="mention_or_reply">Chỉ khi @mention hoặc Reply</option>
@@ -248,11 +381,12 @@ export function BotOverviewTab({
             <label className="space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Chế độ nhóm mặc định</span>
               <select
+                disabled={locked}
                 value={config.defaultGroupMode}
                 onChange={(e) =>
                   void onSaveConfig({ ...config, defaultGroupMode: e.currentTarget.value as "auto" | "copilot" })
                 }
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               >
                 <option value="copilot">Chờ duyệt (Co-pilot)</option>
@@ -261,25 +395,31 @@ export function BotOverviewTab({
             </label>
 
             <label className="space-y-1">
-              <span style={{ color: "var(--text-secondary)" }}>Model nhanh (tán gẫu/nhẹ)</span>
+              <span style={{ color: "var(--text-secondary)" }}>Mô hình nhanh (tán gẫu/nhẹ)</span>
               <input
                 type="text"
-                value={config.fastModel}
-                onChange={(e) => void onSaveConfig({ ...config, fastModel: e.currentTarget.value })}
-                placeholder="Mặc định của agy"
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                disabled={config.enabled || locked}
+                value={fastModelDraft}
+                onChange={(e) => setFastModelDraft(e.currentTarget.value)}
+                onBlur={() => commitTextField("fastModel", fastModelDraft)}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                placeholder="Dùng mô hình mặc định"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
 
             <label className="space-y-1">
-              <span style={{ color: "var(--text-secondary)" }}>Model sâu (CSKH/Kỹ thuật/Web)</span>
+              <span style={{ color: "var(--text-secondary)" }}>Mô hình sâu (CSKH/Kỹ thuật/Web)</span>
               <input
                 type="text"
-                value={config.smartModel}
-                onChange={(e) => void onSaveConfig({ ...config, smartModel: e.currentTarget.value })}
-                placeholder="Mặc định của agy"
-                className="w-full rounded-xl px-2.5 py-2 outline-none"
+                disabled={config.enabled || locked}
+                value={smartModelDraft}
+                onChange={(e) => setSmartModelDraft(e.currentTarget.value)}
+                onBlur={() => commitTextField("smartModel", smartModelDraft)}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                placeholder="Dùng mô hình mặc định"
+                className="w-full rounded-xl px-2.5 py-2 outline-none disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
@@ -289,8 +429,20 @@ export function BotOverviewTab({
         <div className="rounded-2xl p-4 space-y-3" style={{ background: "var(--bg-surface)", border }}>
           <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
             <ShieldCheck size={14} style={{ color: "#22c55e" }} />
-            Hàng rào chống spam & tự nhiên hóa
+            Hạn mức gửi và quyền tra cứu
           </h3>
+
+          <label className="flex items-start gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={config.webSearchEnabled}
+              disabled={locked}
+              onChange={(e) => void onSaveConfig({ ...config, webSearchEnabled: e.currentTarget.checked })}
+            />
+            <span>
+              Cho phép các vai trò đã chọn tra cứu trên DuckDuckGo, kể cả khi chờ duyệt. Bot chỉ gửi từ khóa công khai có sẵn về thời tiết, giá cả, thể thao, tin tức và luật. Nội dung tin nhắn và chữ đọc từ ảnh không được gửi tới công cụ tìm kiếm.
+            </span>
+          </label>
 
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <label className="space-y-1">
@@ -299,11 +451,12 @@ export function BotOverviewTab({
                 type="number"
                 min={1}
                 max={30}
-                value={config.debounceSecs}
-                onChange={(e) =>
-                  void onSaveConfig({ ...config, debounceSecs: Number(e.currentTarget.value) || 4 })
-                }
-                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums"
+                disabled={locked}
+                value={debounceDraft}
+                onChange={(e) => setDebounceDraft(e.currentTarget.value)}
+                onBlur={() => commitNumberField("debounceSecs", debounceDraft, 1, 30, 4, setDebounceDraft)}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
@@ -314,11 +467,12 @@ export function BotOverviewTab({
                 type="number"
                 min={1}
                 max={240}
-                value={config.humanTakeoverMins}
-                onChange={(e) =>
-                  void onSaveConfig({ ...config, humanTakeoverMins: Number(e.currentTarget.value) || 20 })
-                }
-                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums"
+                disabled={locked}
+                value={takeoverDraft}
+                onChange={(e) => setTakeoverDraft(e.currentTarget.value)}
+                onBlur={() => commitNumberField("humanTakeoverMins", takeoverDraft, 1, 240, 20, setTakeoverDraft)}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
@@ -329,14 +483,14 @@ export function BotOverviewTab({
                 type="number"
                 min={1}
                 max={120}
-                value={config.maxRepliesPerHourPerThread}
-                onChange={(e) =>
-                  void onSaveConfig({
-                    ...config,
-                    maxRepliesPerHourPerThread: Number(e.currentTarget.value) || 20,
-                  })
+                disabled={locked}
+                value={maxHourDraft}
+                onChange={(e) => setMaxHourDraft(e.currentTarget.value)}
+                onBlur={() =>
+                  commitNumberField("maxRepliesPerHourPerThread", maxHourDraft, 1, 120, 20, setMaxHourDraft)
                 }
-                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums"
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
@@ -347,35 +501,48 @@ export function BotOverviewTab({
                 type="number"
                 min={2}
                 max={300}
-                value={config.minIntervalSecsPerThread}
-                onChange={(e) =>
-                  void onSaveConfig({
-                    ...config,
-                    minIntervalSecsPerThread: Number(e.currentTarget.value) || 8,
-                  })
+                disabled={locked}
+                value={minIntervalDraft}
+                onChange={(e) => setMinIntervalDraft(e.currentTarget.value)}
+                onBlur={() =>
+                  commitNumberField("minIntervalSecsPerThread", minIntervalDraft, 2, 300, 8, setMinIntervalDraft)
                 }
-                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums"
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                className="w-full rounded-xl px-2.5 py-2 outline-none tabular-nums disabled:opacity-55"
                 style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
               />
             </label>
           </div>
 
+          {takeoverError && (
+            <p role="alert" className="text-xs" style={{ color: "var(--danger-text)" }}>
+              {takeoverError}
+            </p>
+          )}
+
           {status.pausedThreads.length > 0 && (
             <div className="rounded-xl p-2.5 text-xs space-y-1.5" style={{ background: "var(--bg-sidebar)" }}>
               <div className="font-medium" style={{ color: "var(--text-secondary)" }}>
-                Hội thoại đang tạm nghỉ (Human Takeover):
+                Hội thoại đang tạm nghỉ (chủ nhân vừa nhắn tay):
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {status.pausedThreads.map((p) => (
                   <button
                     key={p.threadId}
                     type="button"
-                    onClick={() => void onClearTakeover(p.threadId)}
+                    onClick={async () => {
+                      setTakeoverError("");
+                      try {
+                        await onClearTakeover(p.threadId);
+                      } catch (err) {
+                        setTakeoverError(String(err));
+                      }
+                    }}
                     className="rounded-full px-2.5 py-0.5 text-[11px]"
                     style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
                     title="Bấm để cho Bot hoạt động lại ngay"
                   >
-                    {p.threadId} · Bật lại ×
+                    {p.threadId} (còn {formatMinutesLeft(p.untilTs, Date.now())} phút) · Bật lại ×
                   </button>
                 ))}
               </div>
@@ -393,7 +560,7 @@ export function BotOverviewTab({
               Thử nghiệm phản hồi Bot ngay (mô phỏng an toàn, không gửi thật)
             </h3>
             <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              Kiểm tra cách agy áp dụng vai trò, kho tài liệu, trí nhớ và tra cứu Internet trước khi bật tự động.
+              Mô phỏng có thể gọi AI và tra cứu web nếu được phép. Không gửi tin đến Zalo.
             </p>
           </div>
         </div>
@@ -465,8 +632,11 @@ export function BotOverviewTab({
             style={{ background: "var(--bg-sidebar)", border }}
           >
             <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <span className="rounded-full px-2 py-0.5 font-semibold" style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}>
-                Hành động: {simResult.action}
+              <span
+                className="rounded-full px-2 py-0.5 font-semibold"
+                style={{ background: "var(--accent-soft)", color: simActionMeta?.color || "var(--control-active-text)" }}
+              >
+                {simActionMeta?.label || simResult.action}
               </span>
               {simResult.usedWebSearch && (
                 <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium" style={{ background: "rgba(16,185,129,0.16)", color: "#34d399" }}>
@@ -479,7 +649,7 @@ export function BotOverviewTab({
                 </span>
               )}
               <span style={{ color: "var(--text-secondary)" }}>
-                Model: {simResult.modelUsed || "default"} · {simResult.latencyMs} ms
+                Mô hình: {simResult.modelUsed || "Mặc định"} · {simResult.latencyMs} ms
               </span>
             </div>
             {simResult.replyText && (
