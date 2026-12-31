@@ -6,6 +6,7 @@ import {
   accountAccent,
   cycle,
   noticeRoute,
+  resolveUnifiedThreadAction,
   routeId,
   selectMergedAccountKeys,
   type AccountAccent,
@@ -283,6 +284,24 @@ export function ParallelInbox({
     return out;
   }, [snapshots]);
 
+  const hasNativeWorkspaces = Boolean(profiles?.some((p) => p.coordinator !== undefined));
+
+  const handleOpenUnifiedThread = useCallback(
+    (route: Route) => {
+      const action = resolveUnifiedThreadAction(route, activeKey, hasNativeWorkspaces);
+      if (action === "main" && onOpenMainThread) {
+        onOpenMainThread(route.thread);
+        return;
+      }
+      if (action === "workspace") {
+        openInbox({ key: route.key, epoch: route.epoch, thread: route.thread });
+        return;
+      }
+      choose(route);
+    },
+    [activeKey, hasNativeWorkspaces, onOpenMainThread],
+  );
+
   const handleOpenBotThread = useCallback(
     (profileKey: string, threadId: string) => {
       if (!threadId) return;
@@ -364,6 +383,7 @@ export function ParallelInbox({
             profiles={profiles}
             mergedDefaultSet={mergedDefaultSet}
             excluded={excluded}
+            unreadByKey={unreadByKey}
             keys={keys}
             rows={rows}
             selected={selected}
@@ -387,6 +407,7 @@ export function ParallelInbox({
             onSelectTab={select}
             onRefresh={() => void refresh()}
             onChooseRoute={choose}
+            onOpenFullThread={hasNativeWorkspaces ? handleOpenUnifiedThread : undefined}
             onLoadMore={() => setLimit((n) => n + 80)}
             onOpenDashboard={(add) => {
               setDashboardOpen(true);

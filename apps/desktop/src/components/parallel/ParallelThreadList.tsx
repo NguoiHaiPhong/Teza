@@ -26,6 +26,7 @@ export interface ParallelThreadListProps {
   profiles?: ProfileRow[];
   mergedDefaultSet: Set<string>;
   excluded: Set<string>;
+  unreadByKey?: Map<string, number>;
   keys: string[];
   rows: Array<{ row: Thread; route: Route }>;
   selected?: Route;
@@ -40,6 +41,7 @@ export interface ParallelThreadListProps {
   onSelectTab: (key: string, preserveFilters?: boolean) => void;
   onRefresh: () => void;
   onChooseRoute: (route: Route) => void;
+  onOpenFullThread?: (route: Route) => void;
   onLoadMore: () => void;
   onOpenDashboard: (addAccount?: boolean) => void;
 }
@@ -58,6 +60,7 @@ export function ParallelThreadList({
   profiles,
   mergedDefaultSet,
   excluded,
+  unreadByKey,
   keys,
   rows,
   selected,
@@ -72,6 +75,7 @@ export function ParallelThreadList({
   onSelectTab,
   onRefresh,
   onChooseRoute,
+  onOpenFullThread,
   onLoadMore,
   onOpenDashboard,
 }: ParallelThreadListProps) {
@@ -166,6 +170,7 @@ export function ParallelThreadList({
               .map((p) => {
                 const accent = accents.get(p.key) ?? accountAccent(0);
                 const included = !excluded.has(p.key);
+                const count = unreadByKey?.get(p.key) ?? 0;
                 return (
                   <button
                     key={p.key}
@@ -173,7 +178,7 @@ export function ParallelThreadList({
                     data-filter={p.key}
                     aria-pressed={included}
                     onClick={() => onToggleAccountFilter(p.key)}
-                    className="inline-flex max-w-36 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium transition"
+                    className="inline-flex max-w-40 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium transition"
                     style={
                       included
                         ? {
@@ -194,6 +199,14 @@ export function ParallelThreadList({
                       style={{ background: accent.fg }}
                     />
                     <span className="truncate">{shortTags.get(p.key)}</span>
+                    {count > 0 && (
+                      <span
+                        className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold leading-none tabular-nums"
+                        style={{ background: accent.fg, color: "#ffffff" }}
+                      >
+                        {count > 99 ? "99+" : count}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -263,7 +276,9 @@ export function ParallelThreadList({
               data-thread={r.id}
               data-account={route.key}
               aria-pressed={!!current}
+              title={onOpenFullThread ? `${r.title || r.id} · Nhấn đúp để mở khung chat chính` : undefined}
               onClick={() => onChooseRoute(route)}
+              onDoubleClick={() => onOpenFullThread?.(route)}
               className="hover-menu mb-0.5 flex w-full items-center gap-2.5 rounded-xl px-2.5 text-left transition"
               style={{
                 background: current ? "var(--bg-active)" : undefined,

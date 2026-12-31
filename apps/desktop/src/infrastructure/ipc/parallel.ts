@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Message, MessageReaction, Page, Route, Snapshot } from "../../domain/parallel";
+import type { GifItem, StickerItem } from "../../types";
 import { isTauri } from "./runtime.ts";
 
 const previewSent = new Map<string, Message[]>();
@@ -92,6 +93,82 @@ export const parallelIpc = {
       query: { kind: "media", epoch, thread, msg_id: msgId, thumb },
     });
     return res?.dataUrl ?? "";
+  },
+  async audio({ key, epoch, thread }: Route, msgId: string): Promise<string> {
+    if (!isTauri()) return "";
+    const res = await invoke<{ dataUrl: string }>("parallel_query", {
+      key,
+      query: { kind: "audio", epoch, thread, msg_id: msgId },
+    });
+    return res?.dataUrl ?? "";
+  },
+  async openFile(
+    { key, epoch, thread }: Route,
+    msgId: string,
+    open = true,
+  ): Promise<{ status: string; path: string }> {
+    if (!isTauri()) return { status: "opened", path: "" };
+    return invoke<{ status: string; path: string }>("parallel_query", {
+      key,
+      query: { kind: "openFile", epoch, thread, msg_id: msgId, open },
+    });
+  },
+  async recall({ key, epoch, thread }: Route, msgId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("parallel_query", {
+      key,
+      query: { kind: "recall", epoch, thread, msg_id: msgId },
+    });
+  },
+  async stickers(key: string, keyword?: string): Promise<StickerItem[]> {
+    if (!isTauri()) return [];
+    const res = await invoke<{ items: StickerItem[] }>("parallel_query", {
+      key,
+      query: { kind: "stickers", keyword: keyword?.trim() || null },
+    });
+    return res?.items ?? [];
+  },
+  async sendSticker({ key, epoch, thread }: Route, item: StickerItem): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("parallel_query", {
+      key,
+      query: {
+        kind: "sendSticker",
+        epoch,
+        thread,
+        sticker_id: item.id,
+        cate_id: item.cate_id,
+        sticker_type: item.sticker_type,
+      },
+    });
+  },
+  async gifs(key: string, keyword: string): Promise<GifItem[]> {
+    if (!isTauri()) return [];
+    const res = await invoke<{ items: GifItem[] }>("parallel_query", {
+      key,
+      query: { kind: "gifs", keyword: keyword.trim() },
+    });
+    return res?.items ?? [];
+  },
+  async sendGif({ key, epoch, thread }: Route, item: GifItem): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("parallel_query", {
+      key,
+      query: {
+        kind: "sendGif",
+        epoch,
+        thread,
+        gif_url: item.url,
+        title: item.title ?? null,
+        preview_url: item.preview_url || null,
+        width: item.width ?? null,
+        height: item.height ?? null,
+      },
+    });
+  },
+  async stagePastedImage(dataBase64: string): Promise<string> {
+    if (!isTauri()) return "";
+    return invoke<string>("parallel_stage_pasted_image", { dataBase64 });
   },
   async read({ key, epoch, thread }: Route) {
     if (isTauri()) return invoke("parallel_query", { key, query: { kind: "read", epoch, thread } });

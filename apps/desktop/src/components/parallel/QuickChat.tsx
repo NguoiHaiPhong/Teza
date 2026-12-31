@@ -1,11 +1,13 @@
 import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CheckCheck, ExternalLink, Loader2, RotateCcw } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { CheckCheck, ExternalLink, Loader2, RotateCcw, Upload } from "lucide-react";
 import { inboxTimeline } from "../../domain/inboxRecall";
 import { QuickComposer } from "./QuickComposer";
 import { QuickLightbox, ThreadAvatar } from "./QuickMedia";
 import { QuickMessageRow } from "./QuickMessageRow";
 import { useI18n } from "../../i18n";
+import { isTauri } from "../../infrastructure/ipc/runtime";
 import {
   localDayKey,
   followInboxEnd,
@@ -59,6 +61,10 @@ export function QuickChat({
   const [marking, setMarking] = useState(false);
   const [replyTarget, setReplyTarget] = useState<Message | null>(() => memory.replies.get(id) ?? null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [openingFileId, setOpeningFileId] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [dragHover, setDragHover] = useState(false);
   const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string; recalled: boolean; mode: RecalledMessageDisplayMode } | null>(null);
 
   const scroll = useRef<HTMLDivElement>(null);
@@ -187,6 +193,97 @@ export function QuickChat({
     }
   }
 
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (!alive) return;
+        if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) {
+          setDragHover(false);
+          return;
+        }
+        const kind = event.payload.type;
+        if (kind === "enter" || kind === "over") {
+          setDragHover(true);
+        } else if (kind === "leave") {
+          setDragHover(false);
+        } else if (kind === "drop") {
+          setDragHover(false);
+          const paths = (event.payload.paths ?? []).filter(Boolean);
+          if (!paths.length) return;
+          void memory.transfers.send(id, route, paths, async (dest, path) => {
+            await parallelIpc.sendFile(dest, path, "");
+            window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
+          });
+        }
+      })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      setDragHover(false);
+      unlisten?.();
+    };
+  }, [id, route, memory.transfers]);
+
+  async function handleRecall(msg: Message) {
+    if (msg.recalled || !msg.outgoing) return;
+    try {
+      await parallelIpc.recall(route, msg.id);
+      if (!aliveRef.current) return;
+      setPage((prev) =>
+        prev
+          ? {
+              ...prev,
+              messages: prev.messages.map((item) =>
+                item.id === msg.id ? { ...item, recalled: true } : item,
+              ),
+            }
+          : prev,
+      );
+      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
+      refresh();
+    } catch {
+      if (aliveRef.current) setActionNotice("Không thể thu hồi tin nhắn này.");
+    }
+  }
+
+  async function handleOpenFile(msg: Message, open: boolean) {
+    if (openingFileId) return;
+    setOpeningFileId(msg.id);
+    setActionNotice(null);
+    try {
+      const res = await parallelIpc.openFile(route, msg.id, open);
+      if (!aliveRef.current) return;
+      if (res.status === "revealed_unsafe") {
+        setActionNotice("Tệp thực thi không được mở tự động vì lý do an toàn — đã mở thư mục chứa tệp.");
+      }
+    } catch {
+      if (aliveRef.current) setActionNotice("Không tải hoặc mở được tệp đính kèm này.");
+    } finally {
+      if (aliveRef.current) setOpeningFileId(null);
+    }
+  }
+
+  function handleJumpToQuote(msgId: string) {
+    const box = scroll.current;
+    if (!box || !msgId) return;
+    const escaped =
+      typeof CSS !== "undefined" && CSS.escape ? CSS.escape(msgId) : msgId.replace(/"/g, '\\"');
+    const el = box.querySelector<HTMLElement>(`[data-msg-id="${escaped}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedId(msgId);
+    window.setTimeout(() => {
+      setHighlightedId((cur) => (cur === msgId ? null : cur));
+    }, 1600);
+  }
+
   async function handleReact(msg: Message, emoji = "❤️") {
     try {
       const reactions = await parallelIpc.react(route, msg.id, emoji);
@@ -224,7 +321,21 @@ export function QuickChat({
         : "";
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <section className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {dragHover && (
+        <div
+          className="pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 backdrop-blur-[2px]"
+          style={{
+            background: "color-mix(in srgb, var(--bg-stage) 82%, transparent)",
+            border: "2px dashed var(--accent)",
+          }}
+        >
+          <Upload size={28} style={{ color: "var(--accent)" }} />
+          <p className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+            Thả ảnh hoặc tệp để gửi bằng {owner}
+          </p>
+        </div>
+      )}
       <header
         className="flex h-14 shrink-0 items-center gap-3 px-4"
         style={{ background: "var(--bg-surface)", borderBottom: "1px solid var(--border-subtle)" }}
@@ -303,6 +414,27 @@ export function QuickChat({
           )}
         </div>
       </header>
+
+      {actionNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs"
+          style={{
+            background: "var(--accent-soft)",
+            color: "var(--control-active-text)",
+            borderBottom: "1px solid var(--border-subtle)",
+          }}
+        >
+          <span>{actionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="font-semibold underline"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
 
       {(failed || olderFailed) && page && (
         <div
@@ -412,6 +544,8 @@ export function QuickChat({
               showDayDivider={showDayDivider}
               groupedWithPrev={groupedWithPrev}
               copied={copiedId === m.id}
+              highlighted={highlightedId === m.id}
+              openingFile={openingFileId === m.id}
               onReact={(msg, emoji) => void handleReact(msg, emoji)}
               onReply={(msg) => {
                 memory.replies.set(id, msg);
@@ -422,6 +556,9 @@ export function QuickChat({
                 setCopiedId(msg.id);
                 window.setTimeout(() => setCopiedId((c) => (c === msg.id ? null : c)), 1400);
               }}
+              onRecall={(msg) => void handleRecall(msg)}
+              onOpenFile={(msg, open) => void handleOpenFile(msg, open)}
+              onJumpToQuote={handleJumpToQuote}
               onPreview={payload => setLightbox({ ...payload, recalled: m.recalled, mode: recallMode })}
             />
           );

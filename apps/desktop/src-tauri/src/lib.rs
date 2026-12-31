@@ -37,6 +37,7 @@ mod tts;
 mod ui_prefs;
 mod webapp_accounts;
 mod webview_memory;
+mod window_bounds;
 #[cfg(test)]
 mod tests;
 
@@ -324,6 +325,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
         .manage(account_window::Workspaces::default())
+        .manage(window_bounds::WindowBoundsTracker::default())
         .manage(background::Workers::default())
         .manage(bot::BotManager::new(&base.root))
         .manage(profiles)
@@ -335,6 +337,7 @@ pub fn run() {
             account_window::profile_workspace_chrome,
             parallel::parallel_query,
             parallel::parallel_notice,
+            parallel::parallel_stage_pasted_image,
             profiles::profiles_list,
             profiles::profiles_destination,
             profiles::profiles_background,
@@ -832,6 +835,13 @@ pub fn run() {
                 });
             }
             if let Some(main_win) = app.get_window("main") {
+                if let Some(st) = app.try_state::<AppState>() {
+                    window_bounds::restore_main_window(
+                        app.handle(),
+                        &st.shared_root,
+                        start_hidden_in_tray,
+                    );
+                }
                 if start_hidden_in_tray {
                     let _ = main_win.hide();
                     webview_memory::apply_tray_hidden_memory_profile(app.handle());
@@ -1088,7 +1098,11 @@ pub fn run() {
             let is_media_viewer = media_viewer::is_media_viewer_label(label);
             if is_main {
                 match event {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        window_bounds::schedule_save_from_window(window);
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
+                        window_bounds::flush_now_from_window(window);
                         if window.try_state::<background::Headless>().is_some() {
                             api.prevent_close();
                             let _ = account_window::conceal(window.app_handle());
@@ -1175,6 +1189,7 @@ pub fn run() {
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                window_bounds::flush_cached(app_handle);
                 app_handle.state::<background::Workers>().stop();
                 cleanup_main_tray(app_handle);
                 commands::popout::close_all_chat_popout_windows(app_handle);
