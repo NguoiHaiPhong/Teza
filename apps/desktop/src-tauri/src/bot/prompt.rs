@@ -15,7 +15,7 @@ use crate::AppState;
 use super::ai_source::ResolvedAiService;
 use super::guard::detect_handoff_keyword;
 use super::knowledge::{format_knowledge_hits_for_prompt, search_knowledge_dir};
-use super::memory::{build_memory_context, now_ms};
+use super::memory::build_memory_context;
 use super::types::{
     BotConfig, BotRoleKind, BotRolePreset, BotSimulateRequest, BotSimulateResult,
 };
@@ -55,10 +55,13 @@ impl Default for ParsedBotDecision {
     }
 }
 
-/// Deterministic, collision-free 36-char ACP session slug (`<= MAX_SESSION_SLUG_LEN = 48`)
-/// that strictly isolates `(ai_owner, profile_key, thread_id)` across concurrent turns.
+/// A stopped turn can finish after the same account and thread start again.
+/// Give each invocation its own short slug so cleanup cannot close its successor.
 pub(crate) fn bot_session_slug(ai_owner: &str, profile_key: &str, thread_id: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut hasher = Sha256::new();
+    hasher.update(NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     hasher.update(ai_owner.as_bytes());
     hasher.update([0]);
     hasher.update(profile_key.as_bytes());
@@ -341,7 +344,7 @@ pub(crate) async fn run_simulation(
         return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
     }
     let cancel = AiCancelToken::new();
-    let sim_slug = format!("bot-sim-{}", now_ms());
+    let sim_slug = bot_session_slug(cfg.ai_owner(), &cfg.profile_key, "simulation");
     let invoke_res = invoke_sandboxed_ai(
         state,
         service,
@@ -429,5 +432,7 @@ mod tests {
         assert!(s1.len() <= 48);
         assert_ne!(s1, s2);
         assert_ne!(s1, s3);
+        assert_ne!(s1, bot_session_slug(acc_a, acc_b, "thread-111"));
+        assert_eq!(s1, zalo_core::ai::sanitize_ai_session_slug(&s1));
     }
 }

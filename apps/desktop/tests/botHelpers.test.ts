@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   botActionMeta,
   botCanApprove,
+  botEmergencyAction,
+  commitBotModelDraft,
   botAiOwner,
   sameBotService,
   matchedMemory,
@@ -101,4 +103,35 @@ test("AI source is explicit and status from an earlier owner or provider is igno
   assert.ok(!sameBotService({ ...shared, profileKey: "C" }, status));
   assert.ok(!sameBotService({ ...shared, aiSourceKey: "" }, status));
   assert.ok(!sameBotService({ profileKey: "" }, { profileKey: "", sourceKey: "" }));
+});
+
+test("a blur save cannot swallow the emergency click or allow a premature resume", () => {
+  assert.equal(botEmergencyAction(false, true, false), "stop");
+  assert.equal(botEmergencyAction(true, true, false), null);
+  assert.equal(botEmergencyAction(true, false, false), "resume");
+  assert.equal(botEmergencyAction(false, true, true), "cancel");
+  assert.equal(botEmergencyAction(true, true, true), "cancel");
+});
+
+test("model fields show the committed value after a rejected save or normalization", async () => {
+  for (const previous of ["", "old"]) {
+    let saved = previous;
+    let draft: string | null = " new ";
+    const clear = () => { draft = null; };
+    await commitBotModelDraft(draft, saved, async (model) => {
+      assert.equal(model, "new");
+      return false;
+    }, clear);
+    assert.equal(draft ?? saved, previous);
+
+    draft = " custom ";
+    await commitBotModelDraft(draft, saved, async (model) => {
+      saved = model.toUpperCase();
+      return true;
+    }, clear);
+    assert.equal(draft ?? saved, "CUSTOM");
+    draft = " CUSTOM ";
+    await commitBotModelDraft(draft, saved, async () => assert.fail("unchanged"), clear);
+    assert.equal(draft, null);
+  }
 });

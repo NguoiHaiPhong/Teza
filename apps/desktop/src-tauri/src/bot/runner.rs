@@ -352,7 +352,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     }
 
     let cancel = AiCancelToken::new();
-    let turn_id = format!("bot-{}-{now}", thread_id);
+    let turn_id = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
     mgr.active_cancels
         .lock()
         .await
@@ -469,7 +469,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     };
 
     let profiles = app.state::<crate::profiles::Profiles>();
-    let slug = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
     let ai_res = match super::ai_source::resolve(&state, &profiles, &cfg).await {
         Ok(service) => {
             if mgr.permit(ticket, &slot).await.is_none() { return; }
@@ -479,13 +478,16 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
                 system_prompt,
                 &prompt,
                 (preferred, fallback),
-                &slug,
+                &turn_id,
                 &cancel,
             ).await
         }
         Err(error) => Err(error),
     };
 
+    // Bot requests supply their own context. Release this turn even if a stop or
+    // account switch invalidated its ticket while the provider was responding.
+    super::prompt::shutdown_bot_session(&state, &turn_id).await;
     let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -594,7 +596,8 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     };
 
     let draft = BotPendingDraft {
-            trigger_id: trigger_tail_id,
+            trigger_id: latest_msg.id.clone(),
+            observed_tail_id: trigger_tail_id,
             sender_id: sender_id.clone(),
             role_id: role.id.clone(),
             id: format!("draft-{}-{}", now_ms(), thread_id),
@@ -681,6 +684,26 @@ fn is_current_trigger(page: &Value, trigger: &str) -> bool {
             && m["outgoing"] == false && m["recalled"] == false)
 }
 
+/// A later message from another group member may already have been part of
+/// this burst. It anchors freshness but must never receive the Bot's reaction.
+fn checked_target<'a>(
+    page: &Value,
+    target: &'a str,
+    observed_tail: &str,
+    sender: &str,
+    thread: &str,
+) -> Option<&'a str> {
+    if target.is_empty() || !is_current_trigger(page, observed_tail) {
+        return None;
+    }
+    let msg = page["messages"].as_array()?.iter().find(|m| m["id"] == target)?;
+    let actual_sender = msg["senderId"].as_str()?;
+    // Direct messages without a sender ID use the thread ID at draft creation.
+    let actual_sender = if actual_sender.trim().is_empty() { thread } else { actual_sender };
+    (msg["outgoing"] == false && msg["recalled"] == false && actual_sender == sender)
+        .then_some(target)
+}
+
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
     ticket: u64,
@@ -696,9 +719,14 @@ pub(crate) async fn execute_send_reply(
     let page = parallel::query_profile_internal(app, slot, Query::Page {
         epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
     }).await?;
-    if !is_current_trigger(&page, &draft.trigger_id) {
-        return Err("Hội thoại đã thay đổi. Hãy kiểm tra tin mới nhất trước khi gửi.".into());
-    }
+    let target = checked_target(
+        &page,
+        &draft.trigger_id,
+        &draft.observed_tail_id,
+        &draft.sender_id,
+        thread,
+    )
+    .ok_or("Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.")?;
 
     let query = {
         let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
@@ -716,12 +744,12 @@ pub(crate) async fn execute_send_reply(
                     .ok_or("Cảm xúc không hợp lệ.")?;
                 Query::React {
                     epoch: draft.epoch, thread: thread.clone(),
-                    msg_id: draft.trigger_id.clone(), emoji: emoji.to_owned()
+                    msg_id: target.to_owned(), emoji: emoji.to_owned()
                 }
             }
             "reply" | "quote_reply" if !draft.reply_text.trim().is_empty() => Query::Send {
                 epoch: draft.epoch, thread: thread.clone(), text: draft.reply_text.trim().to_owned(),
-                reply_to: draft.quote_msg_id.clone(),
+                reply_to: draft.quote_msg_id.as_ref().map(|_| target.to_owned()),
             },
             _ => return Err("Phản hồi không hợp lệ.".into()),
         };
@@ -796,6 +824,37 @@ mod tests {
         assert!(!is_current_trigger(&page("b",false,false),"a"));
         assert!(!is_current_trigger(&Value::Null,"a"));
     }
+    #[test]
+    fn reactions_and_quotes_revalidate_the_addressed_message_and_the_tail() {
+        let page = serde_json::json!({"messages": [
+            {"id":"10", "senderId":"a", "outgoing":false, "recalled":false},
+            {"id":"11", "senderId":"b", "outgoing":false, "recalled":false}
+        ]});
+        let target = |p: &Value| checked_target(p, "10", "11", "a", "group");
+        assert_eq!(target(&page), Some("10"));
+        assert_eq!(checked_target(&page, "11", "11", "b", "group"), Some("11"));
+        for field in ["recalled", "outgoing"] {
+            for index in 0..=1 {
+                let mut changed = page.clone();
+                changed["messages"][index][field] = true.into();
+                assert_eq!(target(&changed), None);
+            }
+        }
+        let mut removed = page.clone();
+        removed["messages"].as_array_mut().unwrap().remove(0);
+        assert_eq!(target(&removed), None);
+        let mut changed = page.clone();
+        changed["messages"][0]["senderId"] = "c".into();
+        assert_eq!(target(&changed), None);
+        changed = page.clone();
+        changed["messages"][1]["id"] = "12".into();
+        assert_eq!(target(&changed), None);
+        let direct = serde_json::json!({"messages": [
+            {"id":"dm", "senderId":"", "outgoing":false, "recalled":false}
+        ]});
+        assert_eq!(checked_target(&direct, "dm", "dm", "a", "a"), Some("dm"));
+    }
+
     #[test]
     fn start_and_burst_keep_new_events_and_queue_every_thread() {
         let mut seen = Default::default();
