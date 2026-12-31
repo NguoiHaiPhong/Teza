@@ -102,6 +102,7 @@ export interface BotMemoryStore {
 }
 
 export interface BotPendingDraft {
+  deliveryNote?: string;
   triggerId: string;
   senderId: string;
   roleId: string;

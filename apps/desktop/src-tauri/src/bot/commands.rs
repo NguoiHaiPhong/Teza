@@ -180,7 +180,7 @@ pub(crate) async fn bot_approve_draft(
     }
     // Serialize with any concurrent turn on the same thread to prevent false human takeover.
     let _serial = lane.lock().await;
-    let result = execute_send_reply(window.app_handle(), ticket, &draft).await;
+    let result = execute_send_reply(window.app_handle(), ticket, &mut draft).await;
     if let Err(err) = result {
         let current_gen = mgr.generation.read().await;
         if *current_gen == ticket && mgr.config.lock().await.profile_key == draft.profile_key {

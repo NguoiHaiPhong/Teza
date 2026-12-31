@@ -323,6 +323,13 @@ pub(crate) struct BotPendingDraft {
     /// Last message observed at draft creation. Kept in memory for stale checks only.
     #[serde(skip)]
     pub observed_tail_id: String,
+    #[serde(skip)]
+    pub is_group: bool,
+    /// Only exact confirmations from this delivery may be skipped on retry.
+    #[serde(skip)]
+    pub confirmed_ids: Vec<String>,
+    #[serde(default)]
+    pub delivery_note: String,
     pub sender_id: String,
     pub role_id: String,
     pub id: String,

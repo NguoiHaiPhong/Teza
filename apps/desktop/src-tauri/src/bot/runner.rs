@@ -859,28 +859,31 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         None
     };
 
-    let draft = BotPendingDraft {
-            trigger_id: latest_msg.id.clone(),
-            observed_tail_id: trigger_tail_id,
-            sender_id: sender_id.clone(),
-            role_id: role.id.clone(),
-            id: format!("draft-{}-{}", now_ms(), thread_id),
-            profile_key: slot.clone(),
-            epoch,
-            thread_id: thread_id.clone(),
-            thread_title: thread_title.clone(),
-            sender_name: sender_name.clone(),
-            trigger_preview: combined_text.chars().take(120).collect(),
-            action: parsed.action.clone(),
-            reply_text: parsed.reply_text.clone(),
-            quote_msg_id: quote_id,
-            emoji: parsed.emoji.clone(),
-            role_name: role.name.clone(),
-            created_ts: now_ms(),
-            used_web_search: !web_hits.is_empty(),
-            used_knowledge: !kb_hits.is_empty(),
-            used_ocr: has_any_ocr,
-        };
+    let mut draft = BotPendingDraft {
+        is_group: kind == "group",
+        confirmed_ids: Vec::new(),
+        delivery_note: String::new(),
+        trigger_id: latest_msg.id.clone(),
+        observed_tail_id: trigger_tail_id,
+        sender_id: sender_id.clone(),
+        role_id: role.id.clone(),
+        id: format!("draft-{}-{}", now_ms(), thread_id),
+        profile_key: slot.clone(),
+        epoch,
+        thread_id: thread_id.clone(),
+        thread_title: thread_title.clone(),
+        sender_name: sender_name.clone(),
+        trigger_preview: combined_text.chars().take(120).collect(),
+        action: parsed.action.clone(),
+        reply_text: parsed.reply_text.clone(),
+        quote_msg_id: quote_id,
+        emoji: parsed.emoji.clone(),
+        role_name: role.name.clone(),
+        created_ts: now_ms(),
+        used_web_search: !web_hits.is_empty(),
+        used_knowledge: !kb_hits.is_empty(),
+        used_ocr: has_any_ocr,
+    };
     if reply_mode == BotReplyMode::Copilot {
         {
             let mut drafts = mgr.pending_drafts.lock().await;
@@ -920,9 +923,21 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     if remaining_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(remaining_delay_ms)).await;
     }
-    let send_res = execute_send_reply(&app, ticket, &draft).await;
+    let send_res = execute_send_reply(&app, ticket, &mut draft).await;
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-    let status = if send_res.is_ok() { "sent" } else { "failed" };
+    // A partially completed automatic reply must be reviewed, never retried automatically.
+    let status = if send_res.is_ok() {
+        "sent"
+    } else if !draft.confirmed_ids.is_empty() {
+        let mut drafts = mgr.pending_drafts.lock().await;
+        drafts.insert(0, draft.clone());
+        drafts.truncate(40);
+        drop(drafts);
+        let _ = app.emit_to("main", "teza://bot-draft", &draft);
+        "pending_approval"
+    } else {
+        "failed"
+    };
     let detail = send_res.err().unwrap_or_default();
     mgr.push_activity(
         &app,
@@ -1012,10 +1027,73 @@ fn checked_target<'a>(
     Some(target)
 }
 
+fn validate_delivery(mut page: Value, draft: &BotPendingDraft) -> Result<(), String> {
+    // The lane is held throughout a burst, so dirty events alone cannot tell us
+    // that the owner took over. Exclude only this draft's confirmed sends.
+    let changed = "Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.";
+    let rows = page
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or(changed)?;
+    for id in &draft.confirmed_ids {
+        let pos = rows
+            .iter()
+            .position(|m| {
+                !id.is_empty()
+                    && m["id"] == id.as_str()
+                    && m["outgoing"] == true
+                    && m["recalled"] == false
+            })
+            .ok_or("Chưa xác minh được phần đã gửi. Hãy kiểm tra hội thoại.")?;
+        rows.remove(pos);
+    }
+    checked_target(
+        &page,
+        &draft.trigger_id,
+        &draft.observed_tail_id,
+        &draft.sender_id,
+        &draft.thread_id,
+        draft.is_group
+            && (draft.quote_msg_id.is_some()
+                || draft.action == "react"
+                || !draft.confirmed_ids.is_empty()),
+    )
+    .ok_or(changed)?;
+    Ok(())
+}
+
+async fn refresh_delivery(app: &AppHandle, draft: &BotPendingDraft) -> Result<(), String> {
+    let page = parallel::query_profile_internal(
+        app,
+        &draft.profile_key,
+        Query::Page {
+            epoch: draft.epoch,
+            thread: draft.thread_id.clone(),
+            before: None,
+            local_only: true,
+        },
+    )
+    .await?;
+    validate_delivery(page, draft)
+}
+
+fn keep_remainder(draft: &mut BotPendingDraft, remaining: &[String], reason: &str) -> String {
+    let sent = draft.confirmed_ids.len();
+    if sent == 0 {
+        return reason.to_owned();
+    }
+    draft.reply_text = remaining.join("\n\n");
+    draft.quote_msg_id = None;
+    // A fresh key invalidates any editor buffer holding the full pre-send text.
+    draft.id = format!("{}-part-{sent}", draft.id);
+    draft.delivery_note = format!("Đã gửi {sent}/{} phần. {reason}", sent + remaining.len());
+    draft.delivery_note.clone()
+}
+
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
     ticket: u64,
-    draft: &BotPendingDraft,
+    draft: &mut BotPendingDraft,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
@@ -1024,19 +1102,9 @@ pub(crate) async fn execute_send_reply(
     let thread = &draft.thread_id;
     let stopped = "Bot đã dừng hoặc cấu hình đã thay đổi.";
     if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-    let page = parallel::query_profile_internal(app, slot, Query::Page {
-        epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
-    }).await?;
-    let allow_group_drift = draft.quote_msg_id.is_some() || draft.action == "react";
-    let target = checked_target(
-        &page,
-        &draft.trigger_id,
-        &draft.observed_tail_id,
-        &draft.sender_id,
-        thread,
-        allow_group_drift,
-    )
-    .ok_or("Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.")?;
+    refresh_delivery(app, draft).await?;
+    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+    let target = &draft.trigger_id;
 
     enum DeliveryPlan {
         React(Query),
@@ -1097,47 +1165,58 @@ pub(crate) async fn execute_send_reply(
             }
         }
         DeliveryPlan::Bubbles { chunks, quote_first } => {
-            let mut sent_any = false;
             for (idx, chunk) in chunks.iter().enumerate() {
-                if idx > 0 {
-                    // Natural typing pause proportional to the next bubble's length.
-                    let pause_ms =
-                        (650 + (chunk.chars().count() as u64).saturating_mul(11)).clamp(750, 1750);
-                    tokio::time::sleep(Duration::from_millis(pause_ms)).await;
-                    if crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked).is_err() {
-                        break;
-                    }
-                    let Some(_lease) = mgr.permit(ticket, slot).await else {
-                        break;
-                    };
-                    if mgr.guard.lock().await.is_human_takeover_active(thread, now_ms()) {
-                        break;
-                    }
-                }
-                let query = Query::Send {
-                    epoch: draft.epoch,
-                    thread: thread.clone(),
-                    text: chunk.clone(),
-                    reply_to: if idx == 0 { quote_first.clone() } else { None },
-                };
-                match parallel::query_profile_internal(app, slot, query).await {
-                    Ok(sent) => {
-                        sent_any = true;
-                        if let Some(_lease) = mgr.permit(ticket, slot).await {
-                            mgr.guard.lock().await.record_bot_sent(
-                                thread,
-                                sent.get("id").and_then(Value::as_str),
-                                chunk,
-                                now_ms(),
-                            );
+                let result: Result<Value, String> = async {
+                    if idx > 0 {
+                        let pause_ms = (650 + (chunk.chars().count() as u64).saturating_mul(11))
+                            .clamp(750, 1750);
+                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                        crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+                        if mgr.permit(ticket, slot).await.is_none() {
+                            return Err(stopped.into());
+                        }
+                        refresh_delivery(app, draft).await?;
+                        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
+                        if mgr
+                            .guard
+                            .lock()
+                            .await
+                            .is_human_takeover_active(thread, now_ms())
+                        {
+                            return Err("Chủ tài khoản đã tiếp quản hội thoại.".into());
                         }
                     }
+                    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+                    parallel::query_profile_internal(
+                        app,
+                        slot,
+                        Query::Send {
+                            epoch: draft.epoch,
+                            thread: thread.clone(),
+                            text: chunk.clone(),
+                            reply_to: if idx == 0 { quote_first.clone() } else { None },
+                        },
+                    )
+                    .await
+                }
+                .await;
+                let sent = match result {
+                    Ok(value) => value,
                     Err(err) => {
-                        if sent_any {
+                        if idx > 0 {
                             let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
+                            return Err(keep_remainder(draft, &chunks[idx..], &err));
                         }
                         return Err(err);
                     }
+                };
+                let id = sent.get("id").and_then(Value::as_str);
+                draft.confirmed_ids.push(id.unwrap_or_default().to_owned());
+                if let Some(_lease) = mgr.permit(ticket, slot).await {
+                    mgr.guard
+                        .lock()
+                        .await
+                        .record_bot_sent(thread, id, chunk, now_ms());
                 }
             }
         }
@@ -1191,6 +1270,51 @@ impl BotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_preserves_only_unconfirmed_text_and_revalidates_the_page() {
+        let mut draft: BotPendingDraft = serde_json::from_value(serde_json::json!({
+            "triggerId":"10","senderId":"a","roleId":"","id":"d1","profileKey":"B","epoch":1,
+            "threadId":"g","threadTitle":"","senderName":"","triggerPreview":"","action":"reply",
+            "replyText":"one\n\ntwo\n\nthree","quoteMsgId":"10","roleName":"","createdTs":1,
+            "usedWebSearch":false,"usedKnowledge":false,"usedOcr":false
+        }))
+        .unwrap();
+        draft.observed_tail_id = "10".into();
+        draft.confirmed_ids.push("sent".into());
+        let reason = keep_remainder(&mut draft, &["two".into(), "three".into()], "offline");
+        assert!(reason.contains("1/3") && reason.contains("offline"));
+        assert_eq!(draft.reply_text, "two\n\nthree");
+        assert!(draft.quote_msg_id.is_none());
+        assert_ne!(draft.id, "d1");
+        let page = serde_json::json!({"messages":[
+            {"id":"10","outgoing":false,"senderId":"a","recalled":false},
+            {"id":"sent","outgoing":true,"recalled":false}
+        ]});
+        for group in [false, true] {
+            draft.is_group = group;
+            assert!(validate_delivery(page.clone(), &draft).is_ok());
+            let mut recalled = page.clone();
+            recalled["messages"][0]["recalled"] = true.into();
+            assert!(validate_delivery(recalled, &draft).is_err());
+            let mut missing = page.clone();
+            missing["messages"][1]["id"] = "unconfirmed".into();
+            assert!(validate_delivery(missing, &draft).is_err());
+            for (outgoing, sender) in [(true, "me"), (false, "a"), (false, "b")] {
+                let mut changed = page.clone();
+                changed["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!(
+                        {"id":"new","outgoing":outgoing,"senderId":sender,"recalled":false}
+                    ));
+                assert_eq!(
+                    validate_delivery(changed, &draft).is_ok(),
+                    group && sender == "b"
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_unchanged_incoming_messages_may_be_sent_against() {
         let page = |id:&str, out:bool, recalled:bool| serde_json::json!({
