@@ -24,7 +24,11 @@ pub(crate) fn build_memory_context(
     store: &BotMemoryStore,
     thread_id: &str,
     sender_ids: &[String],
+    is_group: bool,
 ) -> String {
+    // Group prompts are scoped exclusively to the group's topic. Personal notes,
+    // nicknames and style fields can contain private details from direct chats.
+    let sender_ids = if is_group { &[][..] } else { sender_ids };
     let mut sections = Vec::new();
 
     let mut seen = HashSet::new();
@@ -273,8 +277,22 @@ pub(crate) async fn seed_from_primary(
     if req.style_thread_ids.len() > 40 || req.topic_thread_ids.len() > 30 {
         return Err("Mỗi lần chỉ chọn tối đa 40 hội thoại học phong cách và 30 chủ đề.".into());
     }
-    let style_tids = req.style_thread_ids.clone();
-    let topic_tids = req.topic_thread_ids.clone();
+    let style_tids: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        req.style_thread_ids
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect()
+    };
+    let topic_tids: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        req.topic_thread_ids
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect()
+    };
 
     let (dir_threads, style_samples, topic_samples) = tokio::task::spawn_blocking(move || {
         let all_threads = reader
@@ -287,9 +305,9 @@ pub(crate) async fn seed_from_primary(
 
         let mut styles: Vec<(String, String, Vec<String>)> = Vec::new();
         for tid in &style_tids {
-            if !visible_threads.iter().any(|t| &t.id == tid) {
+            let Some(th) = visible_threads.iter().find(|t| &t.id == tid) else {
                 continue;
-            }
+            };
             if let Ok(msgs) = reader.load_messages_before(tid, None, None, 60) {
                 let mut by_sender: std::collections::HashMap<String, (String, Vec<String>)> =
                     std::collections::HashMap::new();
@@ -300,8 +318,10 @@ pub(crate) async fn seed_from_primary(
                     }
                     let sid = if !m.sender_id.trim().is_empty() {
                         m.sender_id.clone()
-                    } else {
+                    } else if th.kind == ThreadKind::Direct {
                         tid.clone()
+                    } else {
+                        continue;
                     };
                     let entry = by_sender
                         .entry(sid)
@@ -341,9 +361,14 @@ pub(crate) async fn seed_from_primary(
         }
 
         let contacts_only = if import_dir {
-            visible_threads
+            let mut directs: Vec<_> = visible_threads
                 .into_iter()
                 .filter(|t| t.kind == ThreadKind::Direct)
+                .collect();
+            directs.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
+            directs
+                .into_iter()
+                .take(super::storage::MAX_CONTACTS)
                 .map(|t| (t.id, t.title, t.alias))
                 .collect()
         } else {
@@ -358,6 +383,9 @@ pub(crate) async fn seed_from_primary(
     let ts = now_ms();
     let mut contacts_imported = 0usize;
     for (uid, title, alias) in dir_threads {
+        if !mem.contacts.contains_key(&uid) && mem.contacts.len() >= super::storage::MAX_CONTACTS {
+            break;
+        }
         let existing = mem.contacts.get(&uid);
         let merged = BotContactProfile {
             sender_id: uid.clone(),
@@ -462,6 +490,7 @@ mod tests {
                 sender_id: "u1".into(),
                 display_name: "Phong".into(),
                 alias: "Phong IT".into(),
+                notes: "private note".into(),
                 addressing_style: "Anh / Em".into(),
                 tone: "ngắn gọn, thân thiện".into(),
                 ..Default::default()
@@ -486,8 +515,11 @@ mod tests {
             },
         );
 
-        let ctx = build_memory_context(&store, "group_public", &["u1".into()]);
-        assert!(ctx.contains("Phong IT"));
+        let direct = build_memory_context(&store, "u1", &["u1".into()], false);
+        assert!(direct.contains("Phong IT") && direct.contains("private note"));
+        let ctx = build_memory_context(&store, "group_public", &["u1".into()], true);
+        assert!(!ctx.contains("Phong IT"));
+        assert!(!ctx.contains("private note"));
         assert!(ctx.contains("Hỗ trợ đơn hàng mới"));
         assert!(!ctx.contains("Lương tháng 12 bí mật"));
     }

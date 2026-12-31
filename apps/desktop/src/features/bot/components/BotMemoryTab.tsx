@@ -22,9 +22,17 @@ export function BotMemoryTab({
   const [destinations, setDestinations] = useState<{id: string; kind: string}[]>();
   useEffect(() => {
     let active = true;
-    if (profileKey) void botIpc.listProfileThreads(profileKey)
-      .then(rows => { if (active) setDestinations(rows); }).catch(() => undefined);
-    return () => { active = false; };
+    if (profileKey && botIpc.available()) {
+      void botIpc
+        .listProfileThreads(profileKey)
+        .then((rows) => {
+          if (active) setDestinations(rows);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      active = false;
+    };
   }, [profileKey]);
   const [memory, setMemory] = useState<BotMemoryStore>({ contacts: {}, topics: {} });
   const [search, setSearch] = useState("");
@@ -33,6 +41,7 @@ export function BotMemoryTab({
   const [seedFilter, setSeedFilter] = useState("");
   const [importDir, setImportDir] = useState(false);
   const [preview, setPreview] = useState<BotSeedPreview | null>(null);
+  const [memoryError, setMemoryError] = useState("");
   const [seedError, setSeedError] = useState("");
   const [styleIds, setStyleIds] = useState<Set<string>>(new Set());
   const [topicIds, setTopicIds] = useState<Set<string>>(new Set());
@@ -40,24 +49,50 @@ export function BotMemoryTab({
   const [seedResult, setSeedResult] = useState<BotSeedResult | null>(null);
   const [editingContact, setEditingContact] = useState<BotContactProfile | null>(null);
   const [editingTopic, setEditingTopic] = useState<BotTopicMemory | null>(null);
+  const [mutating, setMutating] = useState(false);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const border = "1px solid var(--border-subtle)";
 
   async function reloadMemory() {
     if (!botIpc.available()) return;
     try {
-      setMemory(await botIpc.listMemory());
-    } catch {
-      // ignore
+      if (profileKey) setMemory(await botIpc.listMemory(profileKey));
+    } catch (error) {
+      setMemoryError(String(error));
+    }
+  }
+
+  async function saveEdit(write: () => Promise<unknown>, close?: () => void) {
+    if (mutating) return;
+    setMemoryError("");
+    setMutating(true);
+    try {
+      await write();
+      close?.();
+      setConfirmDeleteId(null);
+      resetPreview();
+      await reloadMemory();
+      onMemoryChanged();
+    } catch (error) {
+      setMemoryError(String(error));
+    } finally {
+      setMutating(false);
     }
   }
 
   async function loadPrimaryCandidates() {
     if (!botIpc.available()) return;
+    setLoadingCandidates(true);
+    setSeedError("");
     try {
       setCandidates(await botIpc.listPrimarySeedSources());
-    } catch {
+    } catch (error) {
       setCandidates([]);
+      setSeedError(String(error));
+    } finally {
+      setLoadingCandidates(false);
     }
   }
 
@@ -147,6 +182,11 @@ export function BotMemoryTab({
 
   return (
     <div className="space-y-4">
+      {memoryError && (
+        <p role="alert" className="text-xs" style={{ color: "var(--danger-text)" }}>
+          {memoryError}
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5 text-xs">
           {[
@@ -207,11 +247,16 @@ export function BotMemoryTab({
         <div className="space-y-2">
           {contacts.length === 0 ? (
             <div className="rounded-2xl p-8 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
-              Chưa có hồ sơ phong cách nào. Bot sẽ tự học dần khi nhắn tin, hoặc bạn bấm tab <strong>Nạp dữ liệu từ nick chính</strong> để cung cấp ngay danh bạ và phong cách giao tiếp!
+              {search.trim() ? (
+                "Không tìm thấy hồ sơ phong cách nào khớp với từ khóa tìm kiếm."
+              ) : (
+                <>Chưa có hồ sơ phong cách nào. Bot sẽ tự học dần khi nhắn tin, hoặc bạn bấm tab <strong>Nạp dữ liệu từ nick chính</strong> để cung cấp ngay danh bạ và phong cách giao tiếp!</>
+              )}
             </div>
           ) : (
             contactPage.items.map((c) => {
               const isEditing = editingContact?.senderId === c.senderId;
+              const delKey = `c:${c.senderId}`;
               return (
                 <div key={c.senderId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
                   {isEditing ? (
@@ -222,14 +267,14 @@ export function BotMemoryTab({
                           onChange={(e) => setEditingContact({ ...editingContact, alias: e.currentTarget.value })}
                           placeholder="Tên gợi nhớ..."
                           className="rounded-lg px-2.5 py-1.5 outline-none"
-                          style={{ background: "var(--bg-input)", border }}
+                          style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                         />
                         <input
                           value={editingContact.addressingStyle}
                           onChange={(e) => setEditingContact({ ...editingContact, addressingStyle: e.currentTarget.value })}
                           placeholder="Xưng hô (VD: Anh / Em)"
                           className="rounded-lg px-2.5 py-1.5 outline-none"
-                          style={{ background: "var(--bg-input)", border }}
+                          style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                         />
                       </div>
                       <input
@@ -237,26 +282,29 @@ export function BotMemoryTab({
                         onChange={(e) => setEditingContact({ ...editingContact, tone: e.currentTarget.value })}
                         placeholder="Phong cách giao tiếp..."
                         className="w-full rounded-lg px-2.5 py-1.5 outline-none"
-                        style={{ background: "var(--bg-input)", border }}
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+                      />
+                      <input
+                        value={editingContact.interests}
+                        onChange={(e) => setEditingContact({ ...editingContact, interests: e.currentTarget.value })}
+                        placeholder="Mối quan tâm / chủ đề hay trao đổi..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                       />
                       <input
                         value={editingContact.notes}
                         onChange={(e) => setEditingContact({ ...editingContact, notes: e.currentTarget.value })}
                         placeholder="Ghi chú thêm..."
                         className="w-full rounded-lg px-2.5 py-1.5 outline-none"
-                        style={{ background: "var(--bg-input)", border }}
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                       />
                       <div className="flex justify-end gap-2">
-                        <button type="button" onClick={() => setEditingContact(null)} className="rounded-lg px-3 py-1">Hủy</button>
+                        <button type="button" disabled={mutating} onClick={() => setEditingContact(null)} className="rounded-lg px-3 py-1 disabled:opacity-45">Hủy</button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.upsertContactMemory(editingContact);
-                            setEditingContact(null);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
-                          className="rounded-lg px-3 py-1 font-semibold"
+                          disabled={mutating}
+                          onClick={() => void saveEdit(() => botIpc.upsertContactMemory(profileKey, editingContact), () => setEditingContact(null))}
+                          className="rounded-lg px-3 py-1 font-semibold disabled:opacity-45"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >
                           Lưu
@@ -270,6 +318,11 @@ export function BotMemoryTab({
                           <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
                             {c.alias || c.displayName || c.senderId}
                           </span>
+                          {c.alias && c.displayName && c.alias !== c.displayName && (
+                            <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                              ({c.displayName})
+                            </span>
+                          )}
                           {c.addressingStyle && (
                             <span className="rounded-full px-2 py-0.5 text-[10px]" style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}>
                               {c.addressingStyle}
@@ -280,24 +333,36 @@ export function BotMemoryTab({
                           </span>
                         </div>
                         {c.tone && <p style={{ color: "var(--text-secondary)" }}>Phong cách: {c.tone}</p>}
+                        {c.interests && <p style={{ color: "var(--text-secondary)" }}>Quan tâm: {c.interests}</p>}
                         {c.notes && <p style={{ color: "var(--text-secondary)" }}>Ghi chú: {c.notes}</p>}
                       </div>
-                      <div className="flex shrink-0 gap-1">
-                        <button type="button" onClick={() => setEditingContact(c)} className="hover-menu rounded-lg px-2 py-1" style={{ color: "var(--accent)" }}>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button type="button" disabled={mutating} onClick={() => setEditingContact(c)} className="hover-menu rounded-lg px-2 py-1 disabled:opacity-45" style={{ color: "var(--accent)" }}>
                           Sửa
                         </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await botIpc.deleteContactMemory(c.senderId);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
-                          className="hover-menu rounded-lg p-1.5"
-                          style={{ color: "var(--danger-text)" }}
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        {confirmDeleteId === delKey ? (
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            onClick={() => void saveEdit(() => botIpc.deleteContactMemory(profileKey, c.senderId))}
+                            className="rounded-lg px-2 py-1 font-semibold disabled:opacity-45"
+                            style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                          >
+                            Xác nhận xóa
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            aria-label={`Xóa hồ sơ ${c.alias || c.displayName || c.senderId}`}
+                            title="Xóa hồ sơ"
+                            onClick={() => setConfirmDeleteId(delKey)}
+                            className="hover-menu rounded-lg p-1.5 disabled:opacity-45"
+                            style={{ color: "var(--danger-text)" }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -305,6 +370,7 @@ export function BotMemoryTab({
               );
             })
           )}
+          {contactPage.controls}
         </div>
       )}
 
@@ -313,11 +379,14 @@ export function BotMemoryTab({
         <div className="space-y-2">
           {topics.length === 0 ? (
             <div className="rounded-2xl p-8 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
-              Chưa có trí nhớ chủ đề nào. Mỗi chủ đề được khóa chặt theo từng hội thoại (`threadId`), không bao giờ rò rỉ chéo nhóm.
+              {search.trim()
+                ? "Không tìm thấy trí nhớ chủ đề nào khớp với từ khóa tìm kiếm."
+                : "Chưa có trí nhớ chủ đề nào. Mỗi chủ đề được khóa chặt theo từng hội thoại (mã hội thoại), không bao giờ rò rỉ chéo nhóm."}
             </div>
           ) : (
             topicPage.items.map((tp) => {
               const isEditing = editingTopic?.threadId === tp.threadId;
+              const delKey = `t:${tp.threadId}`;
               return (
                 <div key={tp.threadId} className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-surface)", border }}>
                   {isEditing ? (
@@ -328,26 +397,29 @@ export function BotMemoryTab({
                         onChange={(e) => setEditingTopic({ ...editingTopic, summary: e.currentTarget.value })}
                         placeholder="Bối cảnh & chủ đề chính..."
                         className="w-full rounded-lg px-2.5 py-1.5 outline-none"
-                        style={{ background: "var(--bg-input)", border }}
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                       />
                       <input
                         value={editingTopic.openItems}
                         onChange={(e) => setEditingTopic({ ...editingTopic, openItems: e.currentTarget.value })}
                         placeholder="Các việc đang theo dõi..."
                         className="w-full rounded-lg px-2.5 py-1.5 outline-none"
-                        style={{ background: "var(--bg-input)", border }}
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+                      />
+                      <input
+                        value={editingTopic.facts}
+                        onChange={(e) => setEditingTopic({ ...editingTopic, facts: e.currentTarget.value })}
+                        placeholder="Thông tin cố định của hội thoại..."
+                        className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+                        style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                       />
                       <div className="flex justify-end gap-2">
-                        <button type="button" onClick={() => setEditingTopic(null)} className="rounded-lg px-3 py-1">Hủy</button>
+                        <button type="button" disabled={mutating} onClick={() => setEditingTopic(null)} className="rounded-lg px-3 py-1 disabled:opacity-45">Hủy</button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.upsertTopicMemory(editingTopic);
-                            setEditingTopic(null);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
-                          className="rounded-lg px-3 py-1 font-semibold"
+                          disabled={mutating}
+                          onClick={() => void saveEdit(() => botIpc.upsertTopicMemory(profileKey, editingTopic), () => setEditingTopic(null))}
+                          className="rounded-lg px-3 py-1 font-semibold disabled:opacity-45"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >
                           Lưu
@@ -366,23 +438,37 @@ export function BotMemoryTab({
                         {tp.openItems && (
                           <p style={{ color: "var(--accent)" }}>Đang theo dõi: {tp.openItems}</p>
                         )}
+                        {tp.facts && (
+                          <p style={{ color: "var(--text-secondary)" }}>Thông tin lưu ý: {tp.facts}</p>
+                        )}
                       </div>
-                      <div className="flex shrink-0 gap-1">
-                        <button type="button" onClick={() => setEditingTopic(tp)} className="hover-menu rounded-lg px-2 py-1" style={{ color: "var(--accent)" }}>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button type="button" disabled={mutating} onClick={() => setEditingTopic(tp)} className="hover-menu rounded-lg px-2 py-1 disabled:opacity-45" style={{ color: "var(--accent)" }}>
                           Sửa
                         </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await botIpc.deleteTopicMemory(tp.threadId);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
-                          className="hover-menu rounded-lg p-1.5"
-                          style={{ color: "var(--danger-text)" }}
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        {confirmDeleteId === delKey ? (
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            onClick={() => void saveEdit(() => botIpc.deleteTopicMemory(profileKey, tp.threadId))}
+                            className="rounded-lg px-2 py-1 font-semibold disabled:opacity-45"
+                            style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                          >
+                            Xác nhận xóa
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            aria-label={`Xóa chủ đề ${tp.threadTitle || tp.threadId}`}
+                            title="Xóa chủ đề"
+                            onClick={() => setConfirmDeleteId(delKey)}
+                            className="hover-menu rounded-lg p-1.5 disabled:opacity-45"
+                            style={{ color: "var(--danger-text)" }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -390,6 +476,7 @@ export function BotMemoryTab({
               );
             })
           )}
+          {topicPage.controls}
         </div>
       )}
 
@@ -441,7 +528,16 @@ export function BotMemoryTab({
 
             {sourcePage.controls}
             <div key={sourcePage.page} className="max-h-64 space-y-1 overflow-y-auto pr-1">
-              {sourcePage.items.map((c) => (
+              {loadingCandidates ? (
+                <p className="py-4 text-center" style={{ color: "var(--text-secondary)" }}>
+                  Đang tải danh sách hội thoại từ tài khoản chính...
+                </p>
+              ) : filteredCandidates.length === 0 ? (
+                <p className="py-4 text-center" style={{ color: "var(--text-secondary)" }}>
+                  Không có hội thoại phù hợp.
+                </p>
+              ) : (
+                sourcePage.items.map((c) => (
                 <div
                   key={c.threadId}
                   className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"
@@ -476,34 +572,74 @@ export function BotMemoryTab({
                     </label>
                   </div>
                 </div>
-              ))}
+              )))}
             </div>
           </div>
 
-          {seedError && <p role="alert" className="text-red-500">{seedError}</p>}
+          {seedError && (
+            <p role="alert" style={{ color: "var(--danger-text)" }}>
+              {seedError}
+            </p>
+          )}
           {preview && (
             <div className="space-y-2 rounded-xl p-3" style={{ background: "var(--bg-sidebar)", border }}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>Xem trước · {preview.contacts.length} hồ sơ · {preview.topics.length} chủ đề</strong>
+                <strong>Xem trước thay đổi · {preview.contacts.length} hồ sơ · {preview.topics.length} chủ đề</strong>
                 <button type="button" disabled={seeding} onClick={resetPreview} className="hover-menu rounded px-2 py-1">
                   Hủy xem trước
                 </button>
               </div>
-              <p>Các mục trùng mã sẽ được cập nhật. Hãy kiểm tra cả biệt danh và nội dung chủ đề.</p>
-              {previewPage.controls}
-              <ul key={previewPage.page} className="max-h-56 space-y-2 overflow-y-auto break-words">
-                {previewPage.items.map((row) => "threadId" in row ? (
-                  <li key={"t" + row.threadId}>
-                    <strong>{row.threadTitle || row.threadId}</strong>
-                    <p className="whitespace-pre-wrap">{row.summary}</p>
-                  </li>
-                ) : (
-                  <li key={"c" + row.senderId}>
-                    <strong>{row.displayName || row.senderId}</strong>{" "}
-                    {[row.alias, row.addressingStyle, row.tone].filter(Boolean).join(" · ")}
-                  </li>
-                ))}
-              </ul>
+              {preview.contacts.length === 0 && preview.topics.length === 0 ? (
+                <p style={{ color: "var(--text-secondary)" }}>
+                  Không có thay đổi mới nào so với trí nhớ hiện có của tài khoản Bot.
+                </p>
+              ) : (
+                <>
+                  <p style={{ color: "var(--text-secondary)" }}>
+                    Các mục gắn nhãn <strong>Ghi đè</strong> sẽ cập nhật bản ghi trùng mã hiện có. Hãy kiểm tra trước khi xác nhận.
+                  </p>
+                  {previewPage.controls}
+                  <ul key={previewPage.page} className="max-h-56 space-y-2 overflow-y-auto break-words">
+                    {previewPage.items.map((row) =>
+                      "threadId" in row ? (
+                        <li key={"t" + row.threadId}>
+                          <span
+                            className="mr-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={
+                              memory.topics[row.threadId]
+                                ? { background: "rgba(245,158,11,0.16)", color: "#fbbf24" }
+                                : { background: "rgba(34,197,94,0.16)", color: "#4ade80" }
+                            }
+                          >
+                            {memory.topics[row.threadId] ? "Ghi đè" : "Mới"}
+                          </span>
+                          <strong>{row.threadTitle || row.threadId}</strong>
+                          <p className="whitespace-pre-wrap" style={{ color: "var(--text-secondary)" }}>
+                            {row.summary}
+                          </p>
+                        </li>
+                      ) : (
+                        <li key={"c" + row.senderId}>
+                          <span
+                            className="mr-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={
+                              memory.contacts[row.senderId]
+                                ? { background: "rgba(245,158,11,0.16)", color: "#fbbf24" }
+                                : { background: "rgba(34,197,94,0.16)", color: "#4ade80" }
+                            }
+                          >
+                            {memory.contacts[row.senderId] ? "Ghi đè" : "Mới"}
+                          </span>
+                          <strong>{row.displayName || row.senderId}</strong>{" "}
+                          <span style={{ color: "var(--text-secondary)" }}>
+                            {[row.alias, row.addressingStyle, row.tone].filter(Boolean).join(" · ")}
+                          </span>
+                        </li>
+                      ),
+                    )}
+                  </ul>
+                </>
+              )}
             </div>
           )}
           <div className="flex flex-wrap items-center justify-between gap-3">
