@@ -17,6 +17,8 @@ export function AppTitlebar({
   parallelOpen,
   dashboardOpen,
   activeParallelTab,
+  botBadge,
+  onOpenBotStudio,
   onSelectPrimary,
   onSelectUnified,
   onSelectAccount,
@@ -54,7 +56,11 @@ export function AppTitlebar({
     };
   }, []);
 
-  const showAccountTabs = showAccounts && (profiles.length > 1 || parallelOpen);
+  const showAccountTabs =
+    showAccounts &&
+    (profiles.length > 1 ||
+      parallelOpen ||
+      Boolean(botBadge?.botEnabled || (botBadge?.totalAttention ?? 0) > 0));
 
   function handleDoubleClickDrag() {
     if (!isTauri()) return;
@@ -102,6 +108,8 @@ export function AppTitlebar({
           parallelOpen={parallelOpen}
           dashboardOpen={dashboardOpen}
           activeParallelTab={activeParallelTab}
+          botBadge={botBadge}
+          onOpenBotStudio={onOpenBotStudio}
           onSelectPrimary={onSelectPrimary}
           onSelectUnified={onSelectUnified}
           onSelectAccount={onSelectAccount}

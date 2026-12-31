@@ -27,6 +27,7 @@ type Props = {
   profilesState: ProfilesStoreState;
   aiSettingsOpen: boolean;
   onOpenAiSettings: () => void;
+  botAttentionCount?: number;
   recallMode: RecalledMessageDisplayMode;
   close: () => void;
   onOpenMainThread?: (threadId: string) => void;
@@ -39,6 +40,7 @@ export function ParallelInbox({
   profilesState,
   aiSettingsOpen,
   onOpenAiSettings,
+  botAttentionCount = 0,
   recallMode,
   close,
   onOpenMainThread,
@@ -58,6 +60,7 @@ export function ParallelInbox({
   const [dashboardOpen, setDashboardOpen] = useState(Boolean(target.manage || target.addAccount));
   const [botStudioOpen, setBotStudioOpen] = useState(Boolean(target.botStudio));
   const [botProfileKey, setBotProfileKey] = useState<string | undefined>(target.botProfileKey);
+  const [botInitialTab, setBotInitialTab] = useState<Target["botTab"]>(target.botTab);
   const [dashboardAction, setDashboardAction] = useState<"add" | null>(
     target.addAccount ? "add" : null,
   );
@@ -124,6 +127,7 @@ export function ParallelInbox({
       setHandledTarget(target);
       setDashboardOpen(false);
       setBotProfileKey(target.botProfileKey);
+      setBotInitialTab(target.botTab);
       setBotStudioOpen(true);
       return;
     }
@@ -268,6 +272,30 @@ export function ParallelInbox({
     [refresh],
   );
 
+  const knownThreadsByProfile = useMemo(() => {
+    const out: Record<string, ReadonlyArray<{ id: string; title: string }>> = {};
+    for (const [k, snap] of Object.entries(snapshots)) {
+      if (snap?.rows) {
+        out[k] = snap.rows.map((r) => ({ id: r.id, title: r.title }));
+      }
+    }
+    return out;
+  }, [snapshots]);
+
+  const handleOpenBotThread = useCallback(
+    (profileKey: string, threadId: string) => {
+      if (!threadId) return;
+      if (profileKey === activeKey && onOpenMainThread) {
+        onOpenMainThread(threadId);
+        return;
+      }
+      const snap = snapshots[profileKey];
+      select(profileKey);
+      choose({ key: profileKey, epoch: snap?.epoch ?? 0, thread: threadId });
+    },
+    [activeKey, onOpenMainThread, snapshots],
+  );
+
   return (
     <section
       data-parallel="open"
@@ -278,8 +306,11 @@ export function ParallelInbox({
         <BotStudio
           profiles={roster}
           initialProfileKey={botProfileKey}
+          initialTab={botInitialTab}
+          knownThreadsByProfile={knownThreadsByProfile}
           aiSettingsOpen={aiSettingsOpen}
           onOpenAiSettings={onOpenAiSettings}
+          onOpenThread={handleOpenBotThread}
           onBack={() => {
             setBotStudioOpen(false);
             setDashboardOpen(true);
@@ -289,6 +320,7 @@ export function ParallelInbox({
         <AccountDashboard
           profiles={roster}
           unreadByKey={unreadByKey}
+          botAttentionCount={botAttentionCount}
           onRefreshProfiles={refresh}
           onReorder={(orderedKeys) => void handleReorder(orderedKeys)}
           onOpenChat={(key) => {
@@ -303,6 +335,7 @@ export function ParallelInbox({
           onOpenMainWindow={close}
           onOpenBotStudio={(key) => {
             setBotProfileKey(key);
+            setBotInitialTab(botAttentionCount > 0 && !key ? "queue" : "overview");
             setDashboardOpen(false);
             setBotStudioOpen(true);
           }}

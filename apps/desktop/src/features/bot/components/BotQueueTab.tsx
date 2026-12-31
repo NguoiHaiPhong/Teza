@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, Loader2, SendHorizontal, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Loader2, MessageSquare, SendHorizontal, X } from "lucide-react";
 import type {
   BotActivityEntry,
   BotHandoffAlert,
@@ -9,19 +9,23 @@ import { botActionMeta } from "../domain/botHelpers";
 
 export function BotQueueTab({
   owner,
+  profileKey,
   canApprove,
   drafts,
   handoffs,
   activity,
+  onOpenThread,
   onApproveDraft,
   onDismissDraft,
   onResolveHandoff,
 }: {
   owner: string;
+  profileKey: string;
   canApprove: boolean;
   drafts: BotPendingDraft[];
   handoffs: BotHandoffAlert[];
   activity: BotActivityEntry[];
+  onOpenThread?: (profileKey: string, threadId: string) => void;
   onApproveDraft: (draftId: string, editedText: string) => Promise<void>;
   onDismissDraft: (draftId: string) => Promise<void>;
   onResolveHandoff: (handoffId: string) => Promise<void>;
@@ -97,15 +101,27 @@ export function BotQueueTab({
                 <div className="font-medium" style={{ color: "#fb923c" }}>{h.reason}</div>
                 <p style={{ color: "var(--text-secondary)" }}>{h.summary}</p>
               </div>
-              <button
-                type="button"
-                disabled={busyId === h.id}
-                onClick={() => void runAction(h.id, () => onResolveHandoff(h.id))}
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl px-3 py-1.5 font-semibold disabled:opacity-45"
-                style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
-              >
-                <CheckCircle2 size={13} /> Đã xử lý
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onOpenThread && profileKey && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenThread(profileKey, h.threadId)}
+                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5 font-semibold"
+                    style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
+                  >
+                    <MessageSquare size={13} /> Mở hội thoại
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busyId === h.id}
+                  onClick={() => void runAction(h.id, () => onResolveHandoff(h.id))}
+                  className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 font-semibold disabled:opacity-45"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
+                >
+                  <CheckCircle2 size={13} /> Đã xử lý
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -161,36 +177,48 @@ export function BotQueueTab({
                     style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
                   />
                 )}
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    disabled={isSending || isDismissing}
-                    onClick={() => void runAction(d.id, () => onDismissDraft(d.id))}
-                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5 disabled:opacity-45"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <X size={13} /> Bỏ qua
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canApprove || sendingId !== null || isDismissing || (d.action !== "react" && !text.trim())}
-                    onClick={async () => {
-                      setError("");
-                      setSendingId(d.id);
-                      try {
-                        await onApproveDraft(d.id, text);
-                      } catch (err) {
-                        setError("Chưa xác nhận gửi. Kiểm tra hội thoại trước khi thử lại. " + String(err));
-                      } finally {
-                        setSendingId(null);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 font-semibold transition disabled:opacity-45"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {isSending ? <Loader2 size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
-                    <span>Duyệt & Gửi ngay</span>
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {onOpenThread ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenThread(d.profileKey, d.threadId)}
+                      className="hover-menu inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <MessageSquare size={12} /> Mở hội thoại
+                    </button>
+                  ) : <span />}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isSending || isDismissing}
+                      onClick={() => void runAction(d.id, () => onDismissDraft(d.id))}
+                      className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5 disabled:opacity-45"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <X size={13} /> Bỏ qua
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canApprove || sendingId !== null || isDismissing || (d.action !== "react" && !text.trim())}
+                      onClick={async () => {
+                        setError("");
+                        setSendingId(d.id);
+                        try {
+                          await onApproveDraft(d.id, text);
+                        } catch (err) {
+                          setError("Chưa xác nhận gửi. Kiểm tra hội thoại trước khi thử lại. " + String(err));
+                        } finally {
+                          setSendingId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 font-semibold transition disabled:opacity-45"
+                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                    >
+                      {isSending ? <Loader2 size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
+                      <span>Duyệt & Gửi ngay</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             );

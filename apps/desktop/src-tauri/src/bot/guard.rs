@@ -252,15 +252,34 @@ pub(crate) fn evaluate_trigger(
     }
 }
 
+fn normalize_token_phrase(raw: &str) -> String {
+    strip_vi_accents(raw)
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn message_mentions_bot(text: &str, bot_name: &str) -> bool {
     let clean_name = bot_name.trim();
     if clean_name.is_empty() {
         return false;
     }
     let hay = strip_vi_accents(text).to_lowercase();
-    let needle = strip_vi_accents(clean_name).to_lowercase();
-    hay.contains(&format!("@{needle}"))
-        || (needle.len() >= 3 && hay.split_whitespace().any(|w| w.trim_matches(|c: char| !c.is_alphanumeric()) == needle))
+    let needle_raw = strip_vi_accents(clean_name).to_lowercase();
+    if hay.contains(&format!("@{needle_raw}")) {
+        return true;
+    }
+    let needle = normalize_token_phrase(clean_name);
+    if needle.len() < 3 {
+        return false;
+    }
+    let hay_tokens = normalize_token_phrase(text);
+    if hay_tokens.is_empty() {
+        return false;
+    }
+    format!(" {hay_tokens} ").contains(&format!(" {needle} "))
 }
 
 pub(crate) fn looks_like_question_or_help(text: &str) -> bool {
@@ -271,30 +290,60 @@ pub(crate) fn looks_like_question_or_help(text: &str) -> bool {
     if trimmed.contains('?') {
         return true;
     }
-    let lower = strip_vi_accents(trimmed).to_lowercase();
+    let lower = normalize_token_phrase(trimmed);
+    if lower.is_empty() {
+        return false;
+    }
+    let padded = format!(" {lower} ");
     const CUES: &[&str] = &[
-        "cho hoi",
-        "hoi chut",
-        "ai biet",
-        "lam sao",
-        "nhu the nao",
-        "tai sao",
-        "bao nhieu",
-        "gia bao nhieu",
-        "co ban",
-        "con hang",
-        "tu van",
-        "ho tro",
-        "bi loi",
-        "fix",
-        "tra cuu",
-        "kiem tra giup",
-        "huong dan",
-        "o dau",
-        "khi nao",
-        "bot oi",
+        " cho hoi ",
+        " hoi chut ",
+        " ai biet ",
+        " lam sao ",
+        " nhu the nao ",
+        " the nao ",
+        " ra sao ",
+        " tai sao ",
+        " vi sao ",
+        " bao nhieu ",
+        " gia bao nhieu ",
+        " co ban ",
+        " con hang ",
+        " tu van ",
+        " ho tro ",
+        " bi loi ",
+        " fix ",
+        " tra cuu ",
+        " kiem tra giup ",
+        " huong dan ",
+        " o dau ",
+        " khi nao ",
+        " bao gio ",
+        " may gio ",
+        " la gi ",
+        " gi vay ",
+        " gi the ",
+        " sao vay ",
+        " nen chon ",
+        " duoc khong ",
+        " duoc ko ",
+        " phai khong ",
+        " dung khong ",
+        " bot oi ",
     ];
-    CUES.iter().any(|c| lower.contains(c))
+    if CUES.iter().any(|c| padded.contains(c)) {
+        return true;
+    }
+    // Natural Vietnamese yes/no questions without a trailing '?' (e.g. "có đi mexico không", "đi ko").
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() >= 2 {
+        if let Some(&last) = words.last() {
+            if matches!(last, "khong" | "ko" | "khum" | "hong" | "hem" | "chua") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option<String> {
@@ -407,5 +456,22 @@ mod tests {
         assert_eq!(scrub_web_query("090 111 2222 OTP 654321 thời tiết Hải Phòng"),"thời tiết hôm nay Hải Phòng");
         assert!(scrub_web_query("Tìm trên mạng mã đơn riêng 654321").is_empty());
         assert!(!BotConfig::default().web_search_enabled);
+    }
+
+    #[test]
+    fn multiword_bot_mentions_and_vietnamese_questions_without_mark_are_detected() {
+        assert!(message_mentions_bot("@Long Vũ có đi không", "Long Vũ"));
+        assert!(message_mentions_bot("Long Vũ có đi mexico không", "Long Vũ"));
+        assert!(message_mentions_bot("long vu, coi giup cai nay", "Long Vũ"));
+        assert!(!message_mentions_bot("alongvua nay di choi", "Long Vũ"));
+        assert!(!message_mentions_bot("hôm nay trời đẹp quá", "Long Vũ"));
+
+        assert!(looks_like_question_or_help("có đi mexico không"));
+        assert!(looks_like_question_or_help("anh em chiều đi ko"));
+        assert!(looks_like_question_or_help("file này gửi chưa"));
+        assert!(looks_like_question_or_help("cái này là gì"));
+        assert!(!looks_like_question_or_help("ok anh"));
+        assert!(!looks_like_question_or_help("vâng ạ"));
+        assert!(!looks_like_question_or_help("không"));
     }
 }

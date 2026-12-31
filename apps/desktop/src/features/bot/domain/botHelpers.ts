@@ -69,6 +69,8 @@ export function filterTopicMemories(
 
 export function roleBadgeAccent(kind: string): { fg: string; bg: string; label: string } {
   switch (kind) {
+    case "auto":
+      return { fg: "#2dd4bf", bg: "rgba(45,212,191,0.16)", label: "Tự động linh hoạt" };
     case "sales_cskh":
       return { fg: "#38bdf8", bg: "rgba(56,189,248,0.14)", label: "CSKH & Bán hàng" };
     case "tech_assistant":
@@ -158,4 +160,92 @@ export function botAiOwner(selection: BotAiSelection) {
 
 export function sameBotService(selection: BotAiSelection, service: { profileKey: string; sourceKey: string }) {
   return !!selection.profileKey && selection.profileKey === service.profileKey && botAiOwner(selection) === service.sourceKey;
+}
+
+export type BotThreadFilterKind = "all" | "group" | "direct" | "enabled";
+
+export interface BotThreadOptionLike {
+  id: string;
+  title: string;
+  kind: string;
+}
+
+export interface BotThreadRuleLike {
+  enabled: boolean;
+  threadTitle?: string;
+}
+
+export function filterBotThreadAssignments<T extends BotThreadOptionLike>(
+  threads: readonly T[],
+  rules: Readonly<Record<string, BotThreadRuleLike | undefined>>,
+  defaults: { defaultDmEnabled: boolean; defaultGroupTrigger: string },
+  query: string,
+  filter: BotThreadFilterKind,
+): T[] {
+  const needle = normalizeFold(query);
+  return threads.filter((th) => {
+    const isGroup = th.kind === "group";
+    if (filter === "group" && !isGroup) return false;
+    if (filter === "direct" && isGroup) return false;
+    if (filter === "enabled") {
+      const rule = rules[th.id];
+      const active = rule
+        ? rule.enabled
+        : isGroup
+          ? defaults.defaultGroupTrigger !== "off"
+          : defaults.defaultDmEnabled;
+      if (!active) return false;
+    }
+    if (!needle) return true;
+    return normalizeFold(`${th.title} ${th.id}`).includes(needle);
+  });
+}
+
+const BACKEND_MODEL_PRESETS: Record<string, readonly string[]> = {
+  antigravity: [
+    "gemini-3-flash",
+    "gemini-3-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "claude-sonnet-4-5",
+  ],
+  cloud_api: [
+    "gpt-4o-mini",
+    "gpt-4o",
+    "gemini-2.5-flash",
+    "claude-3-5-sonnet-latest",
+    "deepseek-chat",
+  ],
+  zeroclaw: ["gemini-2.5-flash", "gpt-4o-mini", "claude-sonnet-4-5"],
+};
+
+export function botModelSuggestions(
+  backend: string | null | undefined,
+  currentModel: string | null | undefined,
+  probedModels: readonly string[] = [],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string | null | undefined) => {
+    const v = (raw ?? "").trim();
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    out.push(v);
+  };
+  push(currentModel);
+  for (const m of probedModels) push(m);
+  for (const m of BACKEND_MODEL_PRESETS[backend ?? ""] ?? []) push(m);
+  return out;
+}
+
+export function resolvePausedThreadLabel(
+  threadId: string,
+  rules: Readonly<Record<string, BotThreadRuleLike | undefined>>,
+  knownThreads: readonly { id: string; title: string }[] = [],
+): string {
+  const fromRule = rules[threadId]?.threadTitle?.trim();
+  if (fromRule) return fromRule;
+  const fromList = knownThreads.find((t) => t.id === threadId)?.title?.trim();
+  if (fromList) return fromList;
+  return threadId;
 }

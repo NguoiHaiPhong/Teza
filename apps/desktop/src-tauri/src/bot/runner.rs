@@ -2,6 +2,7 @@
 //! Human Takeover detection, Auto/Copilot execution, and reply dispatch via worker pipe.
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use zalo_core::ai::AiCancelToken;
@@ -16,7 +17,8 @@ use super::memory::{
 };
 use super::ocr_helper::extract_ocr_text_from_data_url;
 use super::prompt::{
-    bot_session_slug, build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role,
+    bot_session_slug, build_bot_system_prompt, contains_ai_self_disclosure, invoke_sandboxed_ai,
+    parse_bot_decision, select_role, should_use_smart_model, split_reply_bubbles,
 };
 use super::storage::save_activity;
 use super::types::{
@@ -124,7 +126,174 @@ struct ParallelPageMsg {
     #[serde(rename = "type")]
     msg_type: String,
     #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
     quote: Option<Value>,
+}
+
+const MAX_OCR_CACHE_ENTRIES: usize = 200;
+const RECENT_PHOTO_SCAN_WINDOW: usize = 15;
+const MAX_RECENT_PHOTOS_IN_HISTORY: usize = 3;
+const MAX_FRESH_OCR_PER_TURN: usize = 2;
+
+fn is_photo_msg_type(msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    mt.contains("photo")
+        || mt.contains("image")
+        || matches!(mt.as_str(), "2" | "11" | "32" | "chat.doodle" | "5" | "37")
+}
+
+fn is_generic_photo_placeholder(text: &str) -> bool {
+    matches!(
+        text.trim().to_lowercase().as_str(),
+        "" | "[ảnh]" | "[hình ảnh]" | "[photo]" | "[image]"
+    )
+}
+
+fn collect_recent_photo_ids(
+    msgs: &[&ParallelPageMsg],
+    new_incoming: &[&ParallelPageMsg],
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_unique = |id: &str| {
+        let clean = id.trim();
+        if !clean.is_empty() && !ids.iter().any(|existing| existing == clean) {
+            ids.push(clean.to_string());
+        }
+    };
+    // 1. Photos directly inside the newest trigger batch.
+    for m in new_incoming.iter().rev() {
+        if is_photo_msg_type(&m.msg_type) {
+            push_unique(&m.id);
+        }
+    }
+    // 2. Quoted photo explicitly replied to by the newest trigger batch.
+    for m in new_incoming.iter().rev() {
+        if let Some(q) = &m.quote {
+            let has_thumb = q
+                .get("thumb")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if let Some(qid) = q.get("msgId").and_then(Value::as_str) {
+                let referenced_is_photo = has_thumb
+                    || msgs
+                        .iter()
+                        .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
+                if referenced_is_photo {
+                    push_unique(qid);
+                }
+            }
+        }
+    }
+    // 3. Up to MAX_RECENT_PHOTOS_IN_HISTORY most recent photos in the last 15 history messages.
+    let mut history_photos = 0usize;
+    for m in msgs.iter().rev().take(RECENT_PHOTO_SCAN_WINDOW) {
+        if is_photo_msg_type(&m.msg_type) {
+            push_unique(&m.id);
+            history_photos += 1;
+            if history_photos >= MAX_RECENT_PHOTOS_IN_HISTORY {
+                break;
+            }
+        }
+    }
+    ids
+}
+
+fn format_quote_prefix(quote: Option<&Value>, photo_ocr: &HashMap<String, String>) -> String {
+    let Some(q) = quote else {
+        return String::new();
+    };
+    let sender = q
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_text = q
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let q_ocr = q
+        .get("msgId")
+        .and_then(Value::as_str)
+        .and_then(|id| photo_ocr.get(id))
+        .map(|s| s.trim());
+    let snippet: String = if !is_generic_photo_placeholder(raw_text) {
+        raw_text.replace('\n', " ").chars().take(120).collect()
+    } else if let Some(ocr) = q_ocr.filter(|s| !s.is_empty()) {
+        format!(
+            "Ảnh: {}",
+            ocr.replace('\n', " ").chars().take(160).collect::<String>()
+        )
+    } else if q
+        .get("thumb")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "Ảnh".to_string()
+    } else {
+        String::new()
+    };
+    if sender.is_empty() && snippet.is_empty() {
+        return String::new();
+    }
+    if snippet.is_empty() {
+        format!("[trả lời {sender}] ")
+    } else if sender.is_empty() {
+        format!("[trả lời: \"{snippet}\"] ")
+    } else {
+        format!("[trả lời {sender}: \"{snippet}\"] ")
+    }
+}
+
+fn format_history_line(
+    m: &ParallelPageMsg,
+    bot_name: &str,
+    photo_ocr: &HashMap<String, String>,
+) -> Option<String> {
+    if m.recalled {
+        return None;
+    }
+    let who = if m.outgoing {
+        if bot_name.is_empty() {
+            "Mình"
+        } else {
+            bot_name
+        }
+    } else {
+        m.sender.as_str()
+    };
+    let quote_prefix = format_quote_prefix(m.quote.as_ref(), photo_ocr);
+    let body = if is_photo_msg_type(&m.msg_type) {
+        let caption = if is_generic_photo_placeholder(&m.text) {
+            String::new()
+        } else {
+            m.text.trim().replace('\n', " ").chars().take(200).collect()
+        };
+        match photo_ocr.get(&m.id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(ocr) => {
+                let ocr_clean: String = ocr.replace('\n', " ").chars().take(600).collect();
+                if caption.is_empty() {
+                    format!("[Gửi ảnh — chữ đọc từ ảnh: \"{ocr_clean}\"]")
+                } else {
+                    format!("{caption} [Chữ đọc từ ảnh: \"{ocr_clean}\"]")
+                }
+            }
+            None => {
+                if caption.is_empty() {
+                    "[Gửi 1 ảnh]".to_string()
+                } else {
+                    format!("{caption} [Kèm 1 ảnh]")
+                }
+            }
+        }
+    } else if !m.text.trim().is_empty() {
+        m.text.trim().replace('\n', " ").chars().take(260).collect()
+    } else {
+        let file = m.file.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        format!("[Gửi tệp: {}]", file.chars().take(120).collect::<String>())
+    };
+    Some(format!("{who}: {quote_prefix}{body}"))
 }
 
 fn incoming_batch<'a>(
@@ -242,11 +411,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         }
     }
 
-    let bot_name_hint = if cfg.bot_name.trim().is_empty() {
-        "Teza Bot"
-    } else {
-        cfg.bot_name.as_str()
-    };
+    let bot_name_hint = cfg.bot_name.trim();
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
     let new_incoming = incoming_batch(
         &msgs,
@@ -294,19 +459,16 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         latest_msg.sender.clone()
     };
 
-    let bot_name = if cfg.bot_name.trim().is_empty() {
-        "Teza Bot".to_string()
-    } else {
-        cfg.bot_name.clone()
-    };
+    let bot_name = cfg.bot_name.trim().to_string();
     let mentioned = message_mentions_bot(&combined_text, &bot_name);
-    let replied_to_bot = new_incoming.iter().any(|m| {
-        m.quote
-            .as_ref()
-            .and_then(|q| q.get("sender"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case(&bot_name))
-    });
+    let replied_to_bot = !bot_name.is_empty()
+        && new_incoming.iter().any(|m| {
+            m.quote
+                .as_ref()
+                .and_then(|q| q.get("sender"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&bot_name))
+        });
 
     let decision = {
         let mut guard = mgr.guard.lock().await;
@@ -360,38 +522,69 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     let _ = app.emit_to("main", "teza://bot-status", &slot);
 
     drop(lease);
-    // Phase 3: Optional Image OCR on newest image message
-    let mut ocr_text = String::new();
+    // Phase 3: Optional Image OCR on newest incoming photos AND recent context/quoted photos
+    // (cached per message ID on BotManager so follow-up messages referencing earlier photos see them instantly).
+    let mut photo_ocr_map: HashMap<String, String> = HashMap::new();
+    let mut trigger_ocr_text = String::new();
     if role.allow_image_ocr {
-        if let Some(img_msg) = new_incoming.iter().rev().find(|m| {
-            let mt = m.msg_type.to_ascii_lowercase();
-            mt.contains("photo") || mt.contains("image")
-        }) {
-            if let Ok(media_val) = parallel::query_profile_internal(
-                &app,
-                &slot,
-                Query::Media {
-                    epoch,
-                    thread: thread_id.clone(),
-                    msg_id: img_msg.id.clone(),
-                    thumb: false,
-                },
-            )
-            .await
-            {
-                if let Some(data_url) = media_val.get("dataUrl").and_then(Value::as_str) {
-                    if let Some(extracted) = extract_ocr_text_from_data_url(&state, data_url).await {
-                        ocr_text = extracted;
+        let candidate_ids = collect_recent_photo_ids(&msgs, &new_incoming);
+        let mut fresh_ocr_count = 0usize;
+        for pid in candidate_ids {
+            let cache_key = format!("{slot}:{thread_id}:{pid}");
+            let cached = { mgr.ocr_cache.lock().await.get(&cache_key).cloned() };
+            let resolved = match cached {
+                Some(entry) => entry,
+                None => {
+                    if fresh_ocr_count >= MAX_FRESH_OCR_PER_TURN {
+                        continue;
                     }
+                    fresh_ocr_count += 1;
+                    let Ok(media_val) = parallel::query_profile_internal(
+                        &app,
+                        &slot,
+                        Query::Media {
+                            epoch,
+                            thread: thread_id.clone(),
+                            msg_id: pid.clone(),
+                            thumb: false,
+                        },
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let extracted = match media_val.get("dataUrl").and_then(Value::as_str) {
+                        Some(data_url) => extract_ocr_text_from_data_url(&state, data_url).await,
+                        None => None,
+                    };
+                    let mut cache = mgr.ocr_cache.lock().await;
+                    if cache.len() >= MAX_OCR_CACHE_ENTRIES {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, extracted.clone());
+                    extracted
                 }
+            };
+            if let Some(text) = resolved.filter(|s| !s.trim().is_empty()) {
+                if trigger_ocr_text.is_empty()
+                    && new_incoming.iter().any(|m| m.id == pid && is_photo_msg_type(&m.msg_type))
+                {
+                    trigger_ocr_text = text.clone();
+                }
+                photo_ocr_map.insert(pid, text);
             }
         }
     }
 
-    let lookup_query = if ocr_text.is_empty() {
+    let latest_ocr_snippet = if !trigger_ocr_text.is_empty() {
+        trigger_ocr_text.as_str()
+    } else {
+        photo_ocr_map.values().next().map(String::as_str).unwrap_or("")
+    };
+    let lookup_query = if latest_ocr_snippet.is_empty() {
         combined_text.clone()
     } else {
-        format!("{combined_text} {ocr_text}")
+        format!("{combined_text} {latest_ocr_snippet}")
     };
     if mgr.permit(ticket, &slot).await.is_none() { return; }
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &lookup_query, 4);
@@ -424,22 +617,19 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     }
     prompt.push_str("[Lịch sử hội thoại gần nhất]\n");
     for m in msgs.iter().rev().take(20).rev() {
-        if m.recalled || m.text.trim().is_empty() {
-            continue;
+        if let Some(line) = format_history_line(m, &bot_name, &photo_ocr_map) {
+            prompt.push_str(&line);
+            prompt.push('\n');
         }
-        let who = if m.outgoing { bot_name.as_str() } else { m.sender.as_str() };
-        prompt.push_str(&format!(
-            "{}: {}\n",
-            who,
-            m.text.trim().replace('\n', " ").chars().take(240).collect::<String>()
-        ));
     }
-    if !ocr_text.is_empty() {
-        prompt.push_str(&format!("\n[Chữ đọc từ ảnh gửi kèm (OCR)]:\n{ocr_text}\n"));
+    if !trigger_ocr_text.is_empty() {
+        prompt.push_str(&format!("\n[Chữ đọc từ ảnh gửi kèm (OCR)]:\n{trigger_ocr_text}\n"));
     }
+    let trigger_quote_ctx = format_quote_prefix(latest_msg.quote.as_ref(), &photo_ocr_map);
     prompt.push_str(&format!(
-        "\n[Tin nhắn mới cần xử lý từ {}]:\n{}",
+        "\n[Tin nhắn mới cần xử lý từ {}]:\n{}{}",
         sender_name,
+        trigger_quote_ctx,
         if combined_text.is_empty() { "[Ảnh gửi kèm]" } else { &combined_text }
     ));
 
@@ -452,11 +642,15 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         needs_smart_gate,
     );
 
-    let use_smart = !web_hits.is_empty()
-        || !kb_hits.is_empty()
-        || !ocr_text.is_empty()
-        || role.kind == BotRoleKind::TechAssistant
-        || role.kind == BotRoleKind::SalesCskh;
+    let has_any_ocr = !photo_ocr_map.is_empty();
+    let use_smart = should_use_smart_model(
+        &role,
+        &combined_text,
+        !web_hits.is_empty(),
+        !kb_hits.is_empty(),
+        has_any_ocr,
+        needs_smart_gate,
+    );
     let preferred = if use_smart && !cfg.smart_model.is_empty() {
         cfg.smart_model.as_str()
     } else {
@@ -518,6 +712,29 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     let mut parsed = parse_bot_decision(&raw_reply);
     if parsed.action == "react" && !role.allow_reactions {
         parsed = Default::default();
+    }
+    if matches!(parsed.action.as_str(), "reply" | "quote_reply")
+        && contains_ai_self_disclosure(&parsed.reply_text)
+    {
+        mgr.push_activity(
+            &app,
+            &slot,
+            BotActivityEntry {
+                id: format!("act-blk-{}", now_ms()),
+                ts: now_ms(),
+                thread_id,
+                thread_title,
+                sender_name,
+                role_name: role.name,
+                action: "ignore".into(),
+                status: "skipped".into(),
+                preview: "Đã chặn phản hồi có dấu hiệu tự nhận là AI/bot".into(),
+                detail: parsed.reply_text.chars().take(180).collect(),
+                latency_ms,
+            },
+        )
+        .await;
+        return;
     }
     // Persist the observed style and AI notes together after validating the turn.
     // Never copy a group's style note into a private profile.
@@ -615,7 +832,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
             created_ts: now_ms(),
             used_web_search: !web_hits.is_empty(),
             used_knowledge: !kb_hits.is_empty(),
-            used_ocr: !ocr_text.is_empty(),
+            used_ocr: has_any_ocr,
         };
     if reply_mode == BotReplyMode::Copilot {
         {
@@ -646,13 +863,16 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     }
 
     drop(lease);
-    // Auto mode: natural human-like delay + final safety re-check right before sending.
+    // Auto mode: natural human-like delay minus time already spent waiting on AI.
     let jitter = if cfg.max_delay_ms > cfg.min_delay_ms {
         cfg.min_delay_ms + ((now_ms().unsigned_abs()) % (cfg.max_delay_ms - cfg.min_delay_ms))
     } else {
         cfg.min_delay_ms
     };
-    tokio::time::sleep(Duration::from_millis(jitter)).await;
+    let remaining_delay_ms = jitter.saturating_sub(latency_ms);
+    if remaining_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(remaining_delay_ms)).await;
+    }
     let send_res = execute_send_reply(&app, ticket, &draft).await;
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
     let status = if send_res.is_ok() { "sent" } else { "failed" };
@@ -684,24 +904,65 @@ fn is_current_trigger(page: &Value, trigger: &str) -> bool {
             && m["outgoing"] == false && m["recalled"] == false)
 }
 
-/// A later message from another group member may already have been part of
-/// this burst. It anchors freshness but must never receive the Bot's reaction.
+const MAX_GROUP_DRIFT_MESSAGES: usize = 8;
+
+/// Revalidates that the addressed message is still live, incoming, non-recalled, and from
+/// `sender`. When `allow_newer_other_incoming` is true (quoted replies / reactions in active
+/// groups), messages from other members arriving while the AI was thinking are tolerated
+/// up to `MAX_GROUP_DRIFT_MESSAGES`, while any outgoing message (Human Takeover), recalled
+/// target, or follow-up from the same sender still blocks stale delivery.
 fn checked_target<'a>(
     page: &Value,
     target: &'a str,
     observed_tail: &str,
     sender: &str,
     thread: &str,
+    allow_newer_other_incoming: bool,
 ) -> Option<&'a str> {
-    if target.is_empty() || !is_current_trigger(page, observed_tail) {
+    if target.is_empty() || observed_tail.is_empty() {
         return None;
     }
-    let msg = page["messages"].as_array()?.iter().find(|m| m["id"] == target)?;
+    let msgs = page.get("messages").and_then(Value::as_array)?;
+    let target_idx = msgs.iter().position(|m| m["id"] == target)?;
+    let msg = &msgs[target_idx];
     let actual_sender = msg["senderId"].as_str()?;
     // Direct messages without a sender ID use the thread ID at draft creation.
-    let actual_sender = if actual_sender.trim().is_empty() { thread } else { actual_sender };
-    (msg["outgoing"] == false && msg["recalled"] == false && actual_sender == sender)
-        .then_some(target)
+    let actual_sender = if actual_sender.trim().is_empty() {
+        thread
+    } else {
+        actual_sender
+    };
+    if msg["outgoing"] != false || msg["recalled"] != false || actual_sender != sender {
+        return None;
+    }
+
+    if !allow_newer_other_incoming {
+        return is_current_trigger(page, observed_tail).then_some(target);
+    }
+
+    let tail_idx = msgs.iter().position(|m| m["id"] == observed_tail)?;
+    if tail_idx < target_idx {
+        return None;
+    }
+    let after_target = &msgs[target_idx + 1..];
+    if after_target.len() > MAX_GROUP_DRIFT_MESSAGES {
+        return None;
+    }
+    if after_target.iter().any(|m| m["outgoing"] == true) {
+        return None;
+    }
+    let after_tail = &msgs[tail_idx + 1..];
+    if after_tail.iter().any(|m| {
+        if m["recalled"] == true {
+            return false;
+        }
+        let s = m["senderId"].as_str().unwrap_or("");
+        let resolved = if s.trim().is_empty() { thread } else { s };
+        resolved == sender
+    }) {
+        return None;
+    }
+    Some(target)
 }
 
 pub(crate) async fn execute_send_reply(
@@ -719,16 +980,26 @@ pub(crate) async fn execute_send_reply(
     let page = parallel::query_profile_internal(app, slot, Query::Page {
         epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
     }).await?;
+    let allow_group_drift = draft.quote_msg_id.is_some() || draft.action == "react";
     let target = checked_target(
         &page,
         &draft.trigger_id,
         &draft.observed_tail_id,
         &draft.sender_id,
         thread,
+        allow_group_drift,
     )
     .ok_or("Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.")?;
 
-    let query = {
+    enum DeliveryPlan {
+        React(Query),
+        Bubbles {
+            chunks: Vec<String>,
+            quote_first: Option<String>,
+        },
+    }
+
+    let plan = {
         let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
         let cfg = mgr.config.lock().await;
         if cfg.blacklist_thread_ids.contains(thread) || cfg.blacklist_sender_ids.contains(&draft.sender_id)
@@ -736,33 +1007,93 @@ pub(crate) async fn execute_send_reply(
         {
             return Err("Hội thoại hoặc người gửi đã bị chặn.".into());
         }
-        let query = match draft.action.as_str() {
+        let plan = match draft.action.as_str() {
             "react" => {
                 cfg.roles.iter().find(|r| r.id == draft.role_id)
                     .filter(|r| r.allow_reactions).ok_or("Vai trò không cho phép thả cảm xúc.")?;
                 let emoji = draft.emoji.as_deref().filter(|s| matches!(*s, "❤️" | "👍" | "😆" | "😮"))
                     .ok_or("Cảm xúc không hợp lệ.")?;
-                Query::React {
+                DeliveryPlan::React(Query::React {
                     epoch: draft.epoch, thread: thread.clone(),
                     msg_id: target.to_owned(), emoji: emoji.to_owned()
+                })
+            }
+            "reply" | "quote_reply" if !draft.reply_text.trim().is_empty() => {
+                let chunks = split_reply_bubbles(draft.reply_text.trim());
+                if chunks.is_empty() {
+                    return Err("Phản hồi không hợp lệ.".into());
+                }
+                DeliveryPlan::Bubbles {
+                    chunks,
+                    quote_first: draft.quote_msg_id.as_ref().map(|_| target.to_owned()),
                 }
             }
-            "reply" | "quote_reply" if !draft.reply_text.trim().is_empty() => Query::Send {
-                epoch: draft.epoch, thread: thread.clone(), text: draft.reply_text.trim().to_owned(),
-                reply_to: draft.quote_msg_id.as_ref().map(|_| target.to_owned()),
-            },
             _ => return Err("Phản hồi không hợp lệ.".into()),
         };
         let mut guard = mgr.guard.lock().await;
         guard.reserve_delivery(&cfg, thread, now_ms()).map_err(|reason| {
             format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
         })?;
-        query
+        plan
     };
-    let sent = parallel::query_profile_internal(app, slot, query).await?;
-    if let Some(_lease) = mgr.permit(ticket, slot).await {
-        mgr.guard.lock().await.record_bot_sent(thread, sent.get("id").and_then(Value::as_str),
-            &draft.reply_text, now_ms());
+
+    match plan {
+        DeliveryPlan::React(query) => {
+            let sent = parallel::query_profile_internal(app, slot, query).await?;
+            if let Some(_lease) = mgr.permit(ticket, slot).await {
+                mgr.guard.lock().await.record_bot_sent(
+                    thread,
+                    sent.get("id").and_then(Value::as_str),
+                    &draft.reply_text,
+                    now_ms(),
+                );
+            }
+        }
+        DeliveryPlan::Bubbles { chunks, quote_first } => {
+            let mut sent_any = false;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if idx > 0 {
+                    // Natural typing pause proportional to the next bubble's length.
+                    let pause_ms =
+                        (650 + (chunk.chars().count() as u64).saturating_mul(11)).clamp(750, 1750);
+                    tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                    if crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked).is_err() {
+                        break;
+                    }
+                    let Some(_lease) = mgr.permit(ticket, slot).await else {
+                        break;
+                    };
+                    if mgr.guard.lock().await.is_human_takeover_active(thread, now_ms()) {
+                        break;
+                    }
+                }
+                let query = Query::Send {
+                    epoch: draft.epoch,
+                    thread: thread.clone(),
+                    text: chunk.clone(),
+                    reply_to: if idx == 0 { quote_first.clone() } else { None },
+                };
+                match parallel::query_profile_internal(app, slot, query).await {
+                    Ok(sent) => {
+                        sent_any = true;
+                        if let Some(_lease) = mgr.permit(ticket, slot).await {
+                            mgr.guard.lock().await.record_bot_sent(
+                                thread,
+                                sent.get("id").and_then(Value::as_str),
+                                chunk,
+                                now_ms(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if sent_any {
+                            let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
     let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
     Ok(())
@@ -830,29 +1161,47 @@ mod tests {
             {"id":"10", "senderId":"a", "outgoing":false, "recalled":false},
             {"id":"11", "senderId":"b", "outgoing":false, "recalled":false}
         ]});
-        let target = |p: &Value| checked_target(p, "10", "11", "a", "group");
-        assert_eq!(target(&page), Some("10"));
-        assert_eq!(checked_target(&page, "11", "11", "b", "group"), Some("11"));
+        let strict_target = |p: &Value| checked_target(p, "10", "11", "a", "group", false);
+        assert_eq!(strict_target(&page), Some("10"));
+        assert_eq!(checked_target(&page, "11", "11", "b", "group", false), Some("11"));
         for field in ["recalled", "outgoing"] {
             for index in 0..=1 {
                 let mut changed = page.clone();
                 changed["messages"][index][field] = true.into();
-                assert_eq!(target(&changed), None);
+                assert_eq!(strict_target(&changed), None);
             }
         }
         let mut removed = page.clone();
         removed["messages"].as_array_mut().unwrap().remove(0);
-        assert_eq!(target(&removed), None);
+        assert_eq!(strict_target(&removed), None);
         let mut changed = page.clone();
         changed["messages"][0]["senderId"] = "c".into();
-        assert_eq!(target(&changed), None);
+        assert_eq!(strict_target(&changed), None);
         changed = page.clone();
         changed["messages"][1]["id"] = "12".into();
-        assert_eq!(target(&changed), None);
+        assert_eq!(strict_target(&changed), None);
         let direct = serde_json::json!({"messages": [
             {"id":"dm", "senderId":"", "outgoing":false, "recalled":false}
         ]});
-        assert_eq!(checked_target(&direct, "dm", "dm", "a", "a"), Some("dm"));
+        assert_eq!(checked_target(&direct, "dm", "dm", "a", "a", false), Some("dm"));
+
+        // Active-group quoted reply mode: tolerates other members chatting while AI thinks,
+        // but still rejects recalled target, outgoing takeover, same-sender follow-up, or >8 drift.
+        let lively_group = serde_json::json!({"messages": [
+            {"id":"10", "senderId":"a", "outgoing":false, "recalled":false},
+            {"id":"11", "senderId":"b", "outgoing":false, "recalled":false},
+            {"id":"12", "senderId":"c", "outgoing":false, "recalled":false}
+        ]});
+        assert_eq!(checked_target(&lively_group, "10", "11", "a", "group", true), Some("10"));
+        let mut with_takeover = lively_group.clone();
+        with_takeover["messages"][2]["outgoing"] = true.into();
+        assert_eq!(checked_target(&with_takeover, "10", "11", "a", "group", true), None);
+        let mut with_sender_followup = lively_group.clone();
+        with_sender_followup["messages"][2]["senderId"] = "a".into();
+        assert_eq!(checked_target(&with_sender_followup, "10", "11", "a", "group", true), None);
+        let mut with_recalled_target = lively_group.clone();
+        with_recalled_target["messages"][0]["recalled"] = true.into();
+        assert_eq!(checked_target(&with_recalled_target, "10", "11", "a", "group", true), None);
     }
 
     #[test]
@@ -891,5 +1240,42 @@ mod tests {
         let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].sender_id, "user_b");
+    }
+
+    #[test]
+    fn recent_photos_and_quoted_context_appear_in_history_lines() {
+        assert!(is_photo_msg_type("chat.photo"));
+        assert!(is_photo_msg_type("32"));
+        assert!(!is_photo_msg_type("chat.text"));
+
+        let photo_msg: ParallelPageMsg = serde_json::from_value(serde_json::json!({
+            "ts": 100, "id": "p1", "senderId": "nam", "sender": "Nam", "text": "",
+            "type": "chat.photo", "recalled": false, "outgoing": false
+        }))
+        .unwrap();
+        let followup_msg: ParallelPageMsg = serde_json::from_value(serde_json::json!({
+            "ts": 120, "id": "m2", "senderId": "truong", "sender": "Trường Lê",
+            "text": "có đi mexico không",
+            "type": "chat.text", "recalled": false, "outgoing": false,
+            "quote": { "msgId": "p1", "sender": "Nam", "text": "", "thumb": "https://img/p1" }
+        }))
+        .unwrap();
+
+        let all = vec![&photo_msg, &followup_msg];
+        let incoming = vec![&followup_msg];
+        assert_eq!(collect_recent_photo_ids(&all, &incoming), vec!["p1".to_string()]);
+
+        let mut ocr = HashMap::new();
+        ocr.insert(
+            "p1".to_string(),
+            "Nhân viên bị ép đi công tác Mexico, từ chối bị đánh rồi kiện đòi bồi thường".to_string(),
+        );
+        let photo_line = format_history_line(&photo_msg, "Long Vũ", &ocr).unwrap();
+        assert!(photo_line.contains("Nam: [Gửi ảnh — chữ đọc từ ảnh:"));
+        assert!(photo_line.contains("Mexico"));
+
+        let followup_line = format_history_line(&followup_msg, "Long Vũ", &ocr).unwrap();
+        assert!(followup_line.contains("[trả lời Nam: \"Ảnh:"));
+        assert!(followup_line.contains("có đi mexico không"));
     }
 }

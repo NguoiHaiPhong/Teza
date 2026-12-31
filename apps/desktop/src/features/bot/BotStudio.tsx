@@ -21,27 +21,47 @@ import { BotOverviewTab } from "./components/BotOverviewTab";
 import { BotQueueTab } from "./components/BotQueueTab";
 import { BotRolesTab } from "./components/BotRolesTab";
 
-type BotTabId = "overview" | "roles" | "memory" | "queue";
+export type BotTabId = "overview" | "roles" | "memory" | "queue";
 
 export function BotStudio({
   profiles,
   initialProfileKey,
+  initialTab,
+  knownThreadsByProfile,
   aiSettingsOpen,
   onOpenAiSettings,
+  onOpenThread,
   onBack,
 }: {
   profiles: ProfileRow[];
   initialProfileKey?: string;
+  initialTab?: BotTabId;
+  knownThreadsByProfile?: Record<string, ReadonlyArray<{ id: string; title: string }>>;
   aiSettingsOpen: boolean;
   onOpenAiSettings: () => void;
+  onOpenThread?: (profileKey: string, threadId: string) => void;
   onBack: () => void;
 }) {
   const [status, setStatus] = useState<BotStatusSnapshot | null>(null);
-  const [activeTab, setActiveTab] = useState<BotTabId>("overview");
+  const [activeTab, setActiveTab] = useState<BotTabId>(initialTab ?? "overview");
+  const [visitedTabs, setVisitedTabs] = useState<Set<BotTabId>>(
+    () => new Set<BotTabId>([initialTab ?? "overview"]),
+  );
   const [saving, setSaving] = useState(false);
   const [checkingAi, setCheckingAi] = useState(false);
   const saveAttempt = useRef(0);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!initialTab) return;
+    setActiveTab(initialTab);
+    setVisitedTabs((prev) => (prev.has(initialTab) ? prev : new Set([...prev, initialTab])));
+  }, [initialTab]);
+
+  function selectTab(next: BotTabId) {
+    setActiveTab(next);
+    setVisitedTabs((prev) => (prev.has(next) ? prev : new Set([...prev, next])));
+  }
 
   const latest = useRef(0);
   const selected = profiles.find((p) => p.key === status?.config.profileKey);
@@ -143,6 +163,9 @@ export function BotStudio({
   const visibleDrafts =
     status?.pendingDrafts.filter((d) => d.profileKey === status.config.profileKey) ?? [];
   const queueBadge = visibleDrafts.length + openHandoffs;
+  const knownThreads = status?.config.profileKey
+    ? (knownThreadsByProfile?.[status.config.profileKey] ?? [])
+    : [];
 
   return (
     <div
@@ -150,69 +173,69 @@ export function BotStudio({
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-6xl space-y-5">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+        <div className="mx-auto max-w-6xl space-y-4">
           {/* Header */}
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2.5">
-                <Bot size={20} style={{ color: "var(--accent)" }} />
-                <h1 className="text-lg font-bold tracking-tight">Trợ lý Bot</h1>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Bot size={19} style={{ color: "var(--accent)" }} />
+                <h1 className="text-base font-bold tracking-tight">Trợ lý Bot</h1>
+                {status && (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}
+                  >
+                    Tài khoản: <strong style={{ color: "var(--text-primary)" }}>{selected?.name || status.config.profileKey || "Chưa gán"}</strong>
+                  </span>
+                )}
                 {status?.config.enabled && !status.config.emergencyStopped && (
-                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-400">
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
                     {available
                       ? selected?.active
-                        ? "Đã bật · Tài khoản chính"
-                        : "Đã bật · Đã kết nối nền"
-                      : "Đã bật · Chưa kết nối"}
+                        ? "Đang bật · Nick chính"
+                        : "Đang bật · Kết nối nền"
+                      : "Đang bật · Chưa kết nối"}
                   </span>
                 )}
                 {status?.config.emergencyStopped && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2.5 py-0.5 text-xs font-semibold text-red-400">
-                    <ShieldAlert size={12} /> Đã dừng khẩn cấp
+                  <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-red-400">
+                    <ShieldAlert size={11} /> Đã dừng khẩn cấp
                   </span>
                 )}
               </div>
-              <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                Gán 1 tài khoản phụ làm Bot đa vai trò: CSKH, bán hàng, tra cứu Internet, trợ lý kỹ thuật & tán gẫu có trí nhớ tách phạm vi.
-              </p>
+              {status && requested && requested.key !== status.config.profileKey && (
+                <div className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    className="underline disabled:opacity-45"
+                    onClick={() =>
+                      void handleSaveConfig({
+                        ...status.config,
+                        enabled: false,
+                        profileKey: requested.key,
+                        botName: requested.name || status.config.botName,
+                      })
+                    }
+                  >
+                    Chuyển sang {requested.name || requested.key}
+                    {status.config.enabled ? " và tắt Bot" : ""}
+                  </button>
+                </div>
+              )}
             </div>
 
             <button
               type="button"
               data-testid="bot-studio-back"
               onClick={onBack}
-              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium"
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
               style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
             >
               <ArrowLeft size={14} /> Quay lại Quản lý tài khoản
             </button>
           </div>
-
-          {status && (
-            <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              Tài khoản Bot hiện tại:{" "}
-              <strong>{selected?.name || status.config.profileKey || "Chưa gán"}</strong>
-              {requested && requested.key !== status.config.profileKey && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  className="ml-3 underline disabled:opacity-45"
-                  onClick={() =>
-                    void handleSaveConfig({
-                      ...status.config,
-                      enabled: false,
-                      profileKey: requested.key,
-                      botName: requested.name || status.config.botName,
-                    })
-                  }
-                >
-                  Chuyển sang {requested.name || requested.key}
-                  {status.config.enabled ? " và tắt Bot" : ""}
-                </button>
-              )}
-            </div>
-          )}
 
           {(error || status?.restoreError) && (
             <div
@@ -230,7 +253,7 @@ export function BotStudio({
 
           {/* Tabs */}
           <div
-            className="flex flex-wrap gap-1.5 border-b pb-3 text-xs"
+            className="flex flex-wrap gap-1.5 border-b pb-2.5 text-xs"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             {[
@@ -263,22 +286,32 @@ export function BotStudio({
                   key={tab.id}
                   type="button"
                   data-testid={`bot-tab-${tab.id}`}
-                  onClick={() => setActiveTab(tab.id as BotTabId)}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold transition"
+                  onClick={() => selectTab(tab.id as BotTabId)}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition"
                   style={
                     active
                       ? { background: "var(--accent)", color: "var(--text-on-accent)" }
                       : { background: "var(--bg-surface)", color: "var(--text-secondary)", border }
                   }
                 >
-                  <Icon size={14} />
+                  <Icon size={13} />
                   <span>{tab.label}</span>
                   {tab.badge > 0 && (
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums"
                       style={{
-                        background: active ? "rgba(0,0,0,0.22)" : "var(--accent-soft)",
-                        color: active ? "#ffffff" : "var(--control-active-text)",
+                        background:
+                          tab.id === "queue" && !active
+                            ? "rgba(249,115,22,0.2)"
+                            : active
+                              ? "rgba(0,0,0,0.22)"
+                              : "var(--accent-soft)",
+                        color:
+                          tab.id === "queue" && !active
+                            ? "#fb923c"
+                            : active
+                              ? "#ffffff"
+                              : "var(--control-active-text)",
                       }}
                     >
                       {tab.badge}
@@ -289,6 +322,7 @@ export function BotStudio({
             })}
           </div>
 
+          {/* Keep visited tabs mounted per profileKey so in-progress draft edits & seed checkboxes survive tab switching */}
           {!status ? (
             <div
               className="flex items-center justify-center gap-2 py-12 text-xs"
@@ -297,57 +331,74 @@ export function BotStudio({
               <Loader2 size={16} className="animate-spin" style={{ color: "var(--accent)" }} />
               <span>Đang tải cấu hình Trợ lý Bot...</span>
             </div>
-          ) : activeTab === "overview" ? (
-            <BotOverviewTab
-              key={status.config.profileKey}
-              aiSettingsOpen={aiSettingsOpen}
-              onOpenAiSettings={onOpenAiSettings}
-              config={status.config}
-              status={status}
-              profiles={profiles}
-              saving={saving}
-              onSaveConfig={handleSaveConfig}
-              checkingAi={checkingAi}
-              onToggleEmergency={handleEmergency}
-              onClearTakeover={async (tid) => {
-                await botIpc.clearHumanTakeover(tid);
-                await reload(true);
-              }}
-            />
-          ) : activeTab === "roles" ? (
-            <BotRolesTab
-              key={status.config.profileKey}
-              config={status.config}
-              saving={saving || checkingAi}
-              onSaveConfig={handleSaveConfig}
-            />
-          ) : activeTab === "memory" ? (
-            <BotMemoryTab
-              key={status.config.profileKey}
-              profileKey={status.config.profileKey}
-              onMemoryChanged={() => void reload(true)}
-            />
           ) : (
-            <BotQueueTab
-              key={status.config.profileKey}
-              owner={selected?.name || status.config.profileKey}
-              canApprove={canApprove && !saving}
-              drafts={visibleDrafts}
-              handoffs={status.handoffs}
-              activity={status.recentActivity}
-              onApproveDraft={async (id, text) => {
-                await botIpc.approveDraft(id, text);
-                await reload(true);
-              }}
-              onDismissDraft={async (id) => {
-                await botIpc.dismissDraft(id);
-                await reload(true);
-              }}
-              onResolveHandoff={async (id) => {
-                await botIpc.resolveHandoff(id);
-                await reload(true);
-              }}
-            />
+            <div key={status.config.profileKey}>
+              {visitedTabs.has("overview") && (
+                <div className={activeTab === "overview" ? "block" : "hidden"}>
+                  <BotOverviewTab
+                    aiSettingsOpen={aiSettingsOpen}
+                    onOpenAiSettings={onOpenAiSettings}
+                    knownThreads={knownThreads}
+                    config={status.config}
+                    status={status}
+                    profiles={profiles}
+                    saving={saving}
+                    onSaveConfig={handleSaveConfig}
+                    checkingAi={checkingAi}
+                    onToggleEmergency={handleEmergency}
+                    onClearTakeover={async (tid) => {
+                      await botIpc.clearHumanTakeover(tid);
+                      await reload(true);
+                    }}
+                  />
+                </div>
+              )}
+
+              {visitedTabs.has("roles") && (
+                <div className={activeTab === "roles" ? "block" : "hidden"}>
+                  <BotRolesTab
+                    config={status.config}
+                    saving={saving || checkingAi}
+                    onSaveConfig={handleSaveConfig}
+                  />
+                </div>
+              )}
+
+              {visitedTabs.has("memory") && (
+                <div className={activeTab === "memory" ? "block" : "hidden"}>
+                  <BotMemoryTab
+                    profileKey={status.config.profileKey}
+                    onMemoryChanged={() => void reload(true)}
+                  />
+                </div>
+              )}
+
+              {visitedTabs.has("queue") && (
+                <div className={activeTab === "queue" ? "block" : "hidden"}>
+                  <BotQueueTab
+                    owner={selected?.name || status.config.profileKey}
+                    profileKey={status.config.profileKey}
+                    canApprove={canApprove && !saving}
+                    drafts={visibleDrafts}
+                    handoffs={status.handoffs}
+                    activity={status.recentActivity}
+                    onOpenThread={onOpenThread}
+                    onApproveDraft={async (id, text) => {
+                      await botIpc.approveDraft(id, text);
+                      await reload(true);
+                    }}
+                    onDismissDraft={async (id) => {
+                      await botIpc.dismissDraft(id);
+                      await reload(true);
+                    }}
+                    onResolveHandoff={async (id) => {
+                      await botIpc.resolveHandoff(id);
+                      await reload(true);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

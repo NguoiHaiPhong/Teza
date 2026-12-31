@@ -25,6 +25,7 @@ import { AccountConfirmModal, type AccountConfirmAction } from "./AccountConfirm
 export function AccountDashboard({
   profiles,
   unreadByKey,
+  botAttentionCount = 0,
   onRefreshProfiles,
   onReorder,
   onOpenChat,
@@ -36,6 +37,7 @@ export function AccountDashboard({
 }: {
   profiles: ProfileRow[];
   unreadByKey: Map<string, number>;
+  botAttentionCount?: number;
   onRefreshProfiles: () => Promise<void>;
   onReorder: (keys: string[]) => void;
   onOpenChat: (key: string) => void;
@@ -254,6 +256,11 @@ export function AccountDashboard({
                 >
                   <Bot size={14} />
                   <span>Trợ lý Bot AI</span>
+                  {botAttentionCount > 0 && (
+                    <span className="rounded-full bg-orange-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white tabular-nums">
+                      {botAttentionCount > 99 ? "99+" : botAttentionCount}
+                    </span>
+                  )}
                 </button>
               )}
               <button

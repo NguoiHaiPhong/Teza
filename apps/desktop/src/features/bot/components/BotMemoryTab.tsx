@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Check, Database, Download, Loader2, Search, Trash2, User } from "lucide-react";
+import { BookOpen, Check, Database, Download, Loader2, Plus, Search, Trash2, User } from "lucide-react";
 import {
   botIpc,
   type BotContactProfile,
   type BotMemoryStore,
   type BotPrimarySeedCandidate,
+  type BotProfileThreadOption,
   type BotSeedResult,
   type BotSeedPreview,
   type BotTopicMemory,
 } from "../../../infrastructure/ipc/bot";
 import { useBotPage } from "./useBotPage";
+import { BotMemoryCreateForm } from "./BotMemoryCreateForm";
 import { matchedMemory, normalizeFold, filterContactMemories, filterTopicMemories } from "../domain/botHelpers";
 
 export function BotMemoryTab({
@@ -19,7 +21,7 @@ export function BotMemoryTab({
   profileKey: string;
   onMemoryChanged: () => void;
 }) {
-  const [destinations, setDestinations] = useState<{id: string; kind: string}[]>();
+  const [destinations, setDestinations] = useState<BotProfileThreadOption[]>();
   useEffect(() => {
     let active = true;
     if (profileKey && botIpc.available()) {
@@ -52,6 +54,7 @@ export function BotMemoryTab({
   const [mutating, setMutating] = useState(false);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [creatingKind, setCreatingKind] = useState<"contacts" | "topics" | null>(null);
 
   const border = "1px solid var(--border-subtle)";
 
@@ -217,19 +220,47 @@ export function BotMemoryTab({
         </div>
 
         {subView !== "seed" && (
-          <div className="relative w-64">
-            <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 opacity-60" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.currentTarget.value)}
-              placeholder="Tìm trong trí nhớ Bot..."
-              className="w-full rounded-xl py-1.5 pl-8 pr-3 text-xs outline-none"
-              style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-56">
+              <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 opacity-60" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.currentTarget.value)}
+                placeholder="Tìm trong trí nhớ Bot..."
+                className="w-full rounded-xl py-1.5 pl-8 pr-3 text-xs outline-none"
+                style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+              />
+            </div>
+            <button
+              type="button"
+              data-testid={`bot-memory-add-${subView}`}
+              disabled={!profileKey || mutating}
+              onClick={() => setCreatingKind((prev) => (prev === subView ? null : subView))}
+              className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold transition disabled:opacity-45"
+              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+            >
+              <Plus size={13} />
+              <span>{subView === "contacts" ? "Thêm hồ sơ" : "Thêm chủ đề"}</span>
+            </button>
           </div>
         )}
       </div>
+
+      {creatingKind && subView === creatingKind && (
+        <BotMemoryCreateForm
+          kind={creatingKind}
+          threads={destinations ?? []}
+          busy={mutating}
+          onClose={() => setCreatingKind(null)}
+          onCreateContact={(profile) =>
+            saveEdit(() => botIpc.upsertContactMemory(profileKey, profile), () => setCreatingKind(null))
+          }
+          onCreateTopic={(topic) =>
+            saveEdit(() => botIpc.upsertTopicMemory(profileKey, topic), () => setCreatingKind(null))
+          }
+        />
+      )}
 
       <div className="rounded-xl p-3 text-xs" style={{ background: "var(--bg-sidebar)" }}>
         {match ? (

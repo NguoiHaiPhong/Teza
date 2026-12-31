@@ -51,6 +51,7 @@ export type Target = {
   addAccount?: boolean;
   botStudio?: boolean;
   botProfileKey?: string;
+  botTab?: "overview" | "roles" | "memory" | "queue";
 };
 
 export function reorderAccountKeys(keys: readonly string[], fromIndex: number, toIndex: number): string[] {

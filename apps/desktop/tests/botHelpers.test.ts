@@ -4,14 +4,17 @@ import {
   botActionMeta,
   botCanApprove,
   botEmergencyAction,
+  botModelSuggestions,
   commitBotModelDraft,
   botAiOwner,
   sameBotService,
   matchedMemory,
   pageWindow,
+  filterBotThreadAssignments,
   filterContactMemories,
   filterTopicMemories,
   formatMinutesLeft,
+  resolvePausedThreadLabel,
   roleBadgeAccent,
 } from "../src/features/bot/domain/botHelpers.ts";
 
@@ -65,6 +68,7 @@ test("filterTopicMemories filters strictly by thread content and role/action met
   ];
   assert.equal(filterTopicMemories(topics, "bao gia").length, 1);
   assert.equal(filterTopicMemories(topics, "không khớp").length, 0);
+  assert.equal(roleBadgeAccent("auto").label, "Tự động linh hoạt");
   assert.equal(roleBadgeAccent("sales_cskh").label, "CSKH & Bán hàng");
   assert.equal(botActionMeta("handoff", "sent").label, "Chuyển người thật");
   assert.equal(formatMinutesLeft(600_000, 120_000), 8);
@@ -134,4 +138,55 @@ test("model fields show the committed value after a rejected save or normalizati
     await commitBotModelDraft(draft, saved, async () => assert.fail("unchanged"), clear);
     assert.equal(draft, null);
   }
+});
+
+test("filterBotThreadAssignments supports group, direct, enabled, and Vietnamese search filters", () => {
+  const threads = [
+    { id: "g1", title: "Nhóm Kế hoạch", kind: "group" },
+    { id: "d1", title: "Anh Hùng", kind: "direct" },
+    { id: "d2", title: "Chị Lan", kind: "direct" },
+  ];
+  const rules = {
+    g1: { enabled: true, threadTitle: "Nhóm Kế hoạch" },
+    d2: { enabled: false, threadTitle: "Chị Lan" },
+  };
+  const defaults = { defaultDmEnabled: true, defaultGroupTrigger: "off" };
+
+  assert.equal(filterBotThreadAssignments(threads, rules, defaults, "", "all").length, 3);
+  assert.deepEqual(
+    filterBotThreadAssignments(threads, rules, defaults, "", "group").map((t) => t.id),
+    ["g1"],
+  );
+  assert.deepEqual(
+    filterBotThreadAssignments(threads, rules, defaults, "", "direct").map((t) => t.id),
+    ["d1", "d2"],
+  );
+  assert.deepEqual(
+    filterBotThreadAssignments(threads, rules, defaults, "", "enabled").map((t) => t.id),
+    ["g1", "d1"],
+  );
+  assert.deepEqual(
+    filterBotThreadAssignments(threads, rules, defaults, "ke hoach", "all").map((t) => t.id),
+    ["g1"],
+  );
+});
+
+test("botModelSuggestions deduplicates active, probed, and preset models cleanly", () => {
+  const list = botModelSuggestions("antigravity", "gemini-3-flash", ["gemini-4-neon", "gemini-3-flash"]);
+  assert.equal(list[0], "gemini-3-flash");
+  assert.equal(list[1], "gemini-4-neon");
+  assert.equal(list.filter((m) => m === "gemini-3-flash").length, 1);
+  assert.ok(list.includes("gemini-3-pro"));
+});
+
+test("resolvePausedThreadLabel resolves rule title, snapshot title, or falls back to threadId", () => {
+  assert.equal(
+    resolvePausedThreadLabel("g1", { g1: { enabled: true, threadTitle: "Nhóm Sale" } }, []),
+    "Nhóm Sale",
+  );
+  assert.equal(
+    resolvePausedThreadLabel("g2", {}, [{ id: "g2", title: "MTL" }]),
+    "MTL",
+  );
+  assert.equal(resolvePausedThreadLabel("999", {}, []), "999");
 });
