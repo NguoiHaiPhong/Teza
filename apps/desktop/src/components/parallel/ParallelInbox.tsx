@@ -19,11 +19,14 @@ import type { ProfilesStoreState } from "./useProfiles";
 import { AccountDashboard } from "./AccountDashboard";
 import { ParallelThreadList } from "./ParallelThreadList";
 import { QuickChat } from "./QuickChat";
+import { BotStudio } from "../../features/bot";
 
 type Props = {
   target: Target;
   memory: InboxMemory;
   profilesState: ProfilesStoreState;
+  aiSettingsOpen: boolean;
+  onOpenAiSettings: () => void;
   recallMode: RecalledMessageDisplayMode;
   close: () => void;
   onOpenMainThread?: (threadId: string) => void;
@@ -34,6 +37,8 @@ export function ParallelInbox({
   target,
   memory,
   profilesState,
+  aiSettingsOpen,
+  onOpenAiSettings,
   recallMode,
   close,
   onOpenMainThread,
@@ -51,6 +56,8 @@ export function ParallelInbox({
   const [excluded, setExcluded] = useState(memory.excluded);
   const [noticeTick, setNoticeTick] = useState(0);
   const [dashboardOpen, setDashboardOpen] = useState(Boolean(target.manage || target.addAccount));
+  const [botStudioOpen, setBotStudioOpen] = useState(Boolean(target.botStudio));
+  const [botProfileKey, setBotProfileKey] = useState<string | undefined>(target.botProfileKey);
   const [dashboardAction, setDashboardAction] = useState<"add" | null>(
     target.addAccount ? "add" : null,
   );
@@ -59,13 +66,19 @@ export function ParallelInbox({
   const noticeRefreshRef = useRef<{ target: Target; done: boolean } | null>(null);
 
   useEffect(() => {
-    onViewStateChange?.({ tab, dashboardOpen });
-  }, [tab, dashboardOpen, onViewStateChange]);
+    onViewStateChange?.({ tab, dashboardOpen: dashboardOpen || botStudioOpen });
+  }, [tab, dashboardOpen, botStudioOpen, onViewStateChange]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      if (botStudioOpen) {
+        e.preventDefault();
+        setBotStudioOpen(false);
+        setDashboardOpen(true);
+        return;
+      }
       if (dashboardOpen) {
         e.preventDefault();
         if (tab) setDashboardOpen(false);
@@ -82,7 +95,7 @@ export function ParallelInbox({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [close, dashboardOpen, search, tab]);
+  }, [close, dashboardOpen, botStudioOpen, search, tab]);
 
   function choose(route: Route) {
     memory.remember(route);
@@ -95,6 +108,7 @@ export function ParallelInbox({
     memory.tab = key;
     setTab(key);
     setDashboardOpen(false);
+    setBotStudioOpen(false);
     if (!preserveFilters) {
       setSearch("");
       setUnreadOnly(false);
@@ -105,9 +119,18 @@ export function ParallelInbox({
 
   useEffect(() => {
     if (!profiles?.length || handled.current === target) return;
+    if (target.botStudio) {
+      handled.current = target;
+      setHandledTarget(target);
+      setDashboardOpen(false);
+      setBotProfileKey(target.botProfileKey);
+      setBotStudioOpen(true);
+      return;
+    }
     if (target.manage || target.addAccount) {
       handled.current = target;
       setHandledTarget(target);
+      setBotStudioOpen(false);
       setDashboardOpen(true);
       if (target.addAccount) setDashboardAction("add");
       return;
@@ -251,7 +274,18 @@ export function ParallelInbox({
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
     >
-      {dashboardOpen ? (
+      {botStudioOpen ? (
+        <BotStudio
+          profiles={roster}
+          initialProfileKey={botProfileKey}
+          aiSettingsOpen={aiSettingsOpen}
+          onOpenAiSettings={onOpenAiSettings}
+          onBack={() => {
+            setBotStudioOpen(false);
+            setDashboardOpen(true);
+          }}
+        />
+      ) : dashboardOpen ? (
         <AccountDashboard
           profiles={roster}
           unreadByKey={unreadByKey}
@@ -267,6 +301,11 @@ export function ParallelInbox({
             else select(unified);
           }}
           onOpenMainWindow={close}
+          onOpenBotStudio={(key) => {
+            setBotProfileKey(key);
+            setDashboardOpen(false);
+            setBotStudioOpen(true);
+          }}
           initialAction={dashboardAction}
           onConsumeInitialAction={() => setDashboardAction(null)}
         />

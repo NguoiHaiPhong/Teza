@@ -634,6 +634,15 @@ async fn check_thread(s: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) async fn query_profile_internal(app: &AppHandle, key: &str, query: Query) -> Reply {
+    if app.state::<Profiles>().is_current(key) {
+        execute(app, query).await
+    } else {
+        let client = app.state::<Workers>().client(key).ok_or(OFFLINE)?;
+        client.ask(query).await
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn parallel_query(window: WebviewWindow, key: String, mut query: Query) -> Reply {
     if window.label() != "main" {

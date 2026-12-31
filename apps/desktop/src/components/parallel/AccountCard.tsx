@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Bot } from "lucide-react";
 import {
   ArrowRightLeft,
   Check,
@@ -126,6 +127,7 @@ export interface AccountCardProps {
   onToggleMerged: (next: boolean) => void;
   onOpenChat: () => void;
   onOpenMainWindow: () => void;
+  onOpenBotStudio?: () => void;
   onRequestSwitch: () => void;
   onRequestForget: () => void;
 }
@@ -157,6 +159,7 @@ export function AccountCard({
   onToggleMerged,
   onOpenChat,
   onOpenMainWindow,
+  onOpenBotStudio,
   onRequestSwitch,
   onRequestForget,
 }: AccountCardProps) {
@@ -438,6 +441,20 @@ export function AccountCard({
           >
             <ArrowRightLeft size={13} />
             <span>{t("parallelMakePrimary")}</span>
+          </button>
+        )}
+
+        {onOpenBotStudio && (
+          <button
+            type="button"
+            data-testid={`dashboard-bot-btn-${row.key}`}
+            onClick={onOpenBotStudio}
+            title="Cấu hình Trợ lý Bot AI cho tài khoản này"
+            aria-label={`Trợ lý Bot AI · ${name}`}
+            className="hover-menu grid h-8 w-8 shrink-0 place-items-center rounded-xl transition"
+            style={{ background: "var(--accent-soft)", color: "var(--control-active-text)" }}
+          >
+            <Bot size={14} />
           </button>
         )}
 

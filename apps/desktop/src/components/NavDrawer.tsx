@@ -784,6 +784,20 @@ export function NavDrawer({
                 <span>{t("parallelManageAccounts")}</span>
                 <ChevronRight className="ml-auto h-4 w-4 opacity-70" />
               </button>
+              <button
+                type="button"
+                data-testid="nav-bot-studio"
+                onClick={() => {
+                  onClose();
+                  openInbox({ botStudio: true });
+                }}
+                className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left font-medium transition"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <Bot className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{lang === "en" ? "Multi-Role Bot AI" : lang === "ko" ? "다중 역할 봇 AI" : "Trợ lý Bot tự động"}</span>
+                <ChevronRight className="ml-auto h-4 w-4 opacity-70" />
+              </button>
             </div>
           )}
           {!confirmLogout ? (

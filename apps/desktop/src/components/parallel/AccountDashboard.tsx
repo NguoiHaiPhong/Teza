@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
+  Bot,
   GripVertical,
   Inbox,
   MessageSquare,
@@ -29,6 +30,7 @@ export function AccountDashboard({
   onOpenChat,
   onBackToInbox,
   onOpenMainWindow,
+  onOpenBotStudio,
   initialAction,
   onConsumeInitialAction,
 }: {
@@ -39,6 +41,7 @@ export function AccountDashboard({
   onOpenChat: (key: string) => void;
   onBackToInbox: () => void;
   onOpenMainWindow: () => void;
+  onOpenBotStudio?: (profileKey?: string) => void;
   initialAction?: "add" | null;
   onConsumeInitialAction?: () => void;
 }) {
@@ -241,6 +244,18 @@ export function AccountDashboard({
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {onOpenBotStudio && (
+                <button
+                  type="button"
+                  data-testid="dashboard-open-bot-studio"
+                  onClick={() => onOpenBotStudio()}
+                  className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition"
+                  style={{ background: "var(--accent-soft)", color: "var(--control-active-text)", border }}
+                >
+                  <Bot size={14} />
+                  <span>Trợ lý Bot AI</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="dashboard-back-inbox"
@@ -429,6 +444,7 @@ export function AccountDashboard({
                     onToggleMerged={(next) => void toggleMerged(row, next)}
                     onOpenChat={() => onOpenChat(row.key)}
                     onOpenMainWindow={onOpenMainWindow}
+                    onOpenBotStudio={onOpenBotStudio ? () => onOpenBotStudio(row.key) : undefined}
                     onRequestSwitch={() => {
                       setError("");
                       setConfirmAction({ kind: "switch", row });

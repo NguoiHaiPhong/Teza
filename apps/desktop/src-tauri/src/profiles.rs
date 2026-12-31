@@ -290,6 +290,9 @@ impl Profiles {
     pub fn is_current(&self, key: &str) -> bool {
         self.current == key
     }
+    pub(crate) fn current_key(&self) -> &str {
+        &self.current
+    }
     pub fn reopening(&self) -> bool {
         self.index
             .lock()
@@ -332,6 +335,25 @@ impl Profiles {
         let uid = index.slots.iter().find(|s| s.key == key)?.uid.clone();
         self.current = key;
         Some(uid)
+    }
+
+    /// Resolve a registered, signed-in profile for Bot AI. Never accept a path from IPC.
+    pub(crate) fn bot_ai_root(&self, key: &str) -> Result<PathBuf, String> {
+        let available = valid_key(key)
+            && self.index.lock().map_err(|_| BAD)?.slots.iter().any(|slot| {
+                slot.key == key && (!slot.uid.is_empty() || self.is_current(key))
+            });
+        if !available {
+            return Err("Tài khoản không còn trong danh sách. Hãy chọn lại.".into());
+        }
+        let root = folder(&self.base, key);
+        if !root.join("session.json").is_file() {
+            return Err("Tài khoản đã đăng xuất. Hãy đăng nhập lại.".into());
+        }
+        if !self.is_current(key) && crate::commands::settings::is_passcode_enabled_on_disk(&root) {
+            return Err("Tài khoản có mã khóa. Hãy chuyển sang tài khoản đó và mở khóa.".into());
+        }
+        Ok(root)
     }
 
     pub fn paths(&self) -> Result<StoragePaths, String> {
@@ -769,8 +791,14 @@ mod tests {
         b.update(|idx| idx.activate(Some(HOME))).unwrap();
         let again = Profiles::open(temp.clone()).unwrap();
         assert_eq!(again.current, HOME);
+        assert_eq!(again.bot_ai_root(&b.current).unwrap(), alt.root);
+        assert!(again.bot_ai_root("../home").is_err());
+        std::fs::write(alt.root.join("passcode.json"), b"unreadable").unwrap();
+        assert!(again.bot_ai_root(&b.current).is_err());
+        std::fs::remove_file(alt.root.join("passcode.json")).unwrap();
         assert!(again.forget(&b.current).is_err());
         std::fs::remove_file(alt.session_file()).unwrap();
+        assert!(again.bot_ai_root(&b.current).is_err());
         again.forget(&b.current).unwrap();
         assert_eq!(std::fs::read(alt.root.join("keep")).unwrap(), b"history");
         assert_eq!(std::fs::read(home.session_file()).unwrap(), b"untouched");
