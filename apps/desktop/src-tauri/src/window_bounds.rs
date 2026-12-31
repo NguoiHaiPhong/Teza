@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Window};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, Window};
 use zalo_core::data_dir::write_private_atomic;
 
 const STATE_FILE: &str = "window_state.json";
-const MIN_WIDTH: u32 = 640;
+// Sanity check for persisted physical sizes. The actual minimum is logical
+// and comes from the window configuration and the destination monitor.
+const MIN_WIDTH: u32 = 480;
 const MIN_HEIGHT: u32 = 480;
 const MAX_DIMENSION: u32 = 16_384;
 const MINIMIZED_SENTINEL_COORD: i32 = -16_000;
@@ -33,6 +35,7 @@ struct MonitorRect {
     y: i32,
     width: u32,
     height: u32,
+    scale: f64,
 }
 
 #[derive(Default)]
@@ -59,38 +62,48 @@ fn sanitize_bounds(raw: SavedWindowBounds) -> Option<SavedWindowBounds> {
     Some(raw)
 }
 
-fn clamp_to_monitors(bounds: SavedWindowBounds, monitors: &[MonitorRect]) -> SavedWindowBounds {
-    if monitors.is_empty() {
+fn fit_to_monitors(
+    mut bounds: SavedWindowBounds,
+    monitors: &[MonitorRect],
+    minimum: (f64, f64),
+) -> SavedWindowBounds {
+    let Some(primary) = monitors.first() else {
         return bounds;
+    };
+    let left = i64::from(bounds.x);
+    let top = i64::from(bounds.y);
+    let right = left + i64::from(bounds.width);
+    let bottom = top + i64::from(bounds.height);
+    // Prefer the monitor containing most of the window, provided its title bar
+    // can still be reached. The first entry is the primary fallback.
+    let visible = monitors
+        .iter()
+        .filter_map(|m| {
+            let x = i64::from(m.x);
+            let y = i64::from(m.y);
+            let width = right.min(x + i64::from(m.width)) - left.max(x);
+            let height = bottom.min(y + i64::from(m.height)) - top.max(y);
+            (width >= 80 && height >= 40 && top >= y - 32).then_some((width * height, m))
+        })
+        .max_by_key(|(area, _)| *area);
+    let monitor = visible.map_or(primary, |(_, m)| m);
+    let min_width = (minimum.0 * monitor.scale).round() as u32;
+    let min_height = (minimum.1 * monitor.scale).round() as u32;
+    bounds.width = bounds.width.max(min_width).min(monitor.width);
+    bounds.height = bounds.height.max(min_height).min(monitor.height);
+    if visible.is_none() {
+        bounds.x = monitor.x + ((monitor.width - bounds.width) / 2) as i32;
+        bounds.y = monitor.y + ((monitor.height - bounds.height) / 2) as i32;
+    } else if i64::from(bounds.width) != right - left || i64::from(bounds.height) != bottom - top {
+        bounds.x = bounds
+            .x
+            .clamp(monitor.x, monitor.x + (monitor.width - bounds.width) as i32);
+        bounds.y = bounds.y.clamp(
+            monitor.y,
+            monitor.y + (monitor.height - bounds.height) as i32,
+        );
     }
-    // Consider visible if at least an 80x48 titlebar strip lies inside any connected monitor.
-    let bx1 = bounds.x as i64;
-    let by1 = bounds.y as i64;
-    let bx2 = bx1 + bounds.width as i64;
-    let visible = monitors.iter().any(|m| {
-        let mx1 = m.x as i64;
-        let my1 = m.y as i64;
-        let mx2 = mx1 + m.width as i64;
-        let my2 = my1 + m.height as i64;
-        let overlap_w = bx2.min(mx2) - bx1.max(mx1);
-        let overlap_h = (by1 + 96).min(my2) - by1.max(my1);
-        overlap_w >= 80 && overlap_h >= 40 && by1 >= my1 - 32
-    });
-    if visible {
-        return bounds;
-    }
-    let primary = monitors[0];
-    let width = bounds.width.min(primary.width).max(MIN_WIDTH.min(primary.width));
-    let height = bounds.height.min(primary.height).max(MIN_HEIGHT.min(primary.height));
-    let x = primary.x + ((primary.width.saturating_sub(width)) / 2) as i32;
-    let y = primary.y + ((primary.height.saturating_sub(height)) / 2) as i32;
-    SavedWindowBounds {
-        x,
-        y,
-        width,
-        height,
-        maximized: bounds.maximized,
-    }
+    bounds
 }
 
 pub(crate) fn load_bounds(shared_root: &Path) -> Option<SavedWindowBounds> {
@@ -112,31 +125,83 @@ pub(crate) fn restore_main_window(app: &AppHandle, shared_root: &Path, start_hid
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let monitors: Vec<MonitorRect> = window
-        .available_monitors()
-        .unwrap_or_default()
-        .into_iter()
+    apply_bounds(&window, saved, start_hidden);
+}
+
+pub(crate) fn apply_bounds(window: &WebviewWindow, saved: SavedWindowBounds, start_hidden: bool) {
+    let Some(saved) = sanitize_bounds(saved) else {
+        return;
+    };
+    let app = window.app_handle();
+    let min_size = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .map(|w| {
+            (
+                w.min_width.unwrap_or_default(),
+                w.min_height.unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    let primary = window.primary_monitor().ok().flatten();
+    let mut displays = window.available_monitors().unwrap_or_default();
+    if let Some(primary) = primary {
+        displays.retain(|m| m.position() != primary.position());
+        displays.insert(0, primary);
+    }
+    let monitors: Vec<_> = displays
+        .iter()
         .map(|m| {
-            let p = m.position();
-            let s = m.size();
+            let area = m.work_area();
             MonitorRect {
-                x: p.x,
-                y: p.y,
-                width: s.width,
-                height: s.height,
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+                scale: m.scale_factor(),
             }
         })
         .collect();
-    let adjusted = clamp_to_monitors(saved, &monitors);
+    let adjusted = fit_to_monitors(saved.clone(), &monitors, min_size);
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    // Move before sizing so the new monitor's DPI is in effect.
+    let _ = window.set_position(PhysicalPosition::new(adjusted.x, adjusted.y));
+    let _ = window.set_size(PhysicalSize::new(adjusted.width, adjusted.height));
     if let Some(tracker) = app.try_state::<WindowBoundsTracker>() {
+        tracker.save_seq.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = tracker.latest.lock() {
             *guard = Some(adjusted.clone());
         }
     }
-    let _ = window.set_size(PhysicalSize::new(adjusted.width, adjusted.height));
-    let _ = window.set_position(PhysicalPosition::new(adjusted.x, adjusted.y));
+    if adjusted != saved {
+        if let Some(st) = app.try_state::<crate::AppState>() {
+            persist_bounds(&st.shared_root, &adjusted);
+        }
+    }
     if adjusted.maximized && !start_hidden {
         let _ = window.maximize();
+    }
+}
+
+pub(crate) fn last_normal(app: &AppHandle) -> Option<SavedWindowBounds> {
+    let tracker = app.try_state::<WindowBoundsTracker>()?;
+    let snapshot = tracker.latest.lock().ok()?.clone();
+    snapshot
+}
+
+// After a successful handoff a hidden process must not flush stale bounds
+// over the visible profile's newer changes on debounce or exit.
+pub(crate) fn relinquish(app: &AppHandle) {
+    if let Some(tracker) = app.try_state::<WindowBoundsTracker>() {
+        tracker.save_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = tracker.latest.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -281,6 +346,7 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1080,
+            scale: 1.0,
         }];
         let stranded = SavedWindowBounds {
             x: 2400,
@@ -289,7 +355,7 @@ mod tests {
             height: 800,
             maximized: false,
         };
-        let clamped = clamp_to_monitors(stranded, &primary);
+        let clamped = fit_to_monitors(stranded, &primary, (480., 520.));
         assert_eq!(clamped.x, 360);
         assert_eq!(clamped.y, 140);
         assert_eq!(clamped.width, 1200);
@@ -303,6 +369,7 @@ mod tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                scale: 1.5,
             },
         ];
         let on_second = SavedWindowBounds {
@@ -312,7 +379,58 @@ mod tests {
             height: 800,
             maximized: false,
         };
-        assert_eq!(clamp_to_monitors(on_second.clone(), &dual), on_second);
+        assert_eq!(
+            fit_to_monitors(on_second.clone(), &dual, (480., 520.)),
+            on_second
+        );
+    }
+
+    #[test]
+    fn startup_and_handoff_agree_on_destination_dpi_and_work_area() {
+        let primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+            scale: 1.0,
+        };
+        let secondary = MonitorRect {
+            x: -1920,
+            scale: 1.5,
+            ..primary
+        };
+        let screens = [primary, secondary];
+        let fit = |b| fit_to_monitors(b, &screens, (480., 520.));
+        let original = SavedWindowBounds {
+            x: 120,
+            y: 90,
+            width: 1080,
+            height: 710,
+            maximized: false,
+        };
+        assert_eq!(fit(original.clone()), original);
+        let scaled = fit(SavedWindowBounds {
+            x: -1800,
+            ..original.clone()
+        });
+        assert_eq!((scaled.width, scaled.height), (1080, 780));
+        assert_eq!(fit(scaled.clone()), scaled);
+        let narrow = SavedWindowBounds {
+            width: 480,
+            ..original.clone()
+        };
+        assert_eq!(fit(sanitize_bounds(narrow.clone()).unwrap()), narrow);
+        let oversized = fit(SavedWindowBounds {
+            width: 3000,
+            height: 1200,
+            maximized: true,
+            ..original
+        });
+        assert_eq!(
+            (oversized.x, oversized.y, oversized.width, oversized.height),
+            (0, 0, 1920, 1040)
+        );
+        assert!(oversized.maximized);
     }
 
     #[test]
