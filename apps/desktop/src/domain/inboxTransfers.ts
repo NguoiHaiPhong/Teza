@@ -1,9 +1,53 @@
 import type { Route } from "./parallel.ts";
 
+export function insideChat(
+  position: { x: number; y: number } | undefined,
+  rect: { left: number; top: number; right: number; bottom: number } | undefined,
+  pixelRatio: number,
+) {
+  // Tauri reports physical pixels. DOM rectangles use CSS pixels.
+  if (!position || !rect || !(pixelRatio > 0)) return false;
+  const x = position.x / pixelRatio, y = position.y / pixelRatio;
+  return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+}
+
 type Progress = { total: number; done: number; failed: boolean };
 
 // One queue for each conversation, owned by the unlocked session.
 export class InboxTransfers {
+  private pasted = new Map<string, File>();
+  image(path: string) { return this.pasted.get(path); }
+  paste(id: string, file: File) {
+    if (this.busy(id)) return;
+    const path = URL.createObjectURL(file);
+    this.pasted.set(path, file);
+    this.stage(id, [path]);
+  }
+  private release(path: string) {
+    if (this.pasted.delete(path)) URL.revokeObjectURL(path);
+  }
+  private attachments = new Map<string, readonly string[]>();
+  files(id: string) { return this.attachments.get(id); }
+  stage(id: string, paths: string[]) {
+    if (this.busy(id)) return;
+    const next = [...new Set([...(this.files(id) ?? []), ...paths.filter(Boolean)])];
+    if (!next.length) return;
+    this.attachments.set(id, next);
+    this.update(id);
+  }
+  remove(id: string, path: string) {
+    if (this.busy(id)) return;
+    if (!this.files(id)?.includes(path)) return;
+    this.release(path);
+    const rest = this.files(id)?.filter(x => x !== path);
+    if (rest?.length) this.attachments.set(id, rest);
+    else this.attachments.delete(id);
+    this.update(id);
+  }
+  private busy(id: string) {
+    const job = this.get(id);
+    return job && !job.failed;
+  }
   private jobs = new Map<string, Progress>();
   private listeners = new Set<() => void>();
   private version = 0;
@@ -24,6 +68,9 @@ export class InboxTransfers {
   cancelAll() {
     this.version++;
     this.jobs.clear();
+    this.attachments.clear();
+    for (const path of this.pasted.keys()) this.release(path);
+    this.listeners.forEach(fn => fn());
   }
   async send(id: string, route: Route, paths: string[],
     submit: (route: Route, path: string) => Promise<unknown>) {
@@ -38,6 +85,11 @@ export class InboxTransfers {
       this.update(id, { total, done, failed: false });
       try {
         await submit(destination, path);
+        if (version !== this.version) return;
+        this.release(path);
+        const rest = this.files(id)?.filter(x => x !== path);
+        if (rest?.length) this.attachments.set(id, rest);
+        else this.attachments.delete(id);
         done++;
       } catch {
         if (version === this.version) this.update(id, { total, done, failed: true });

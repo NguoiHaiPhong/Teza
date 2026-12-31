@@ -51,6 +51,8 @@ export const en: Record<TranslationKey, string> = {
   parallelReplyingTo: "Replying to",
   parallelAttachPhoto: "Send photo",
   parallelAttachFile: "Send file",
+  parallelDropDraft: "Drop to attach to draft",
+  parallelConfirmFiles: "Send files",
   parallelSendingFile: "Sending file…",
   parallelFileFailed: "Failed to send file. Check your connection and try again.",
   parallelReactHeart: "React with heart",

@@ -10,6 +10,7 @@ import { QuickPickerPopover } from "./QuickPickerPopover";
 type Props = {
   route: Route;
   owner: string;
+  recipient: string;
   ownerColor: string;
   memory: InboxMemory;
   replyTarget: Message | null;
@@ -19,6 +20,7 @@ type Props = {
 export function QuickComposer({
   route,
   owner,
+  recipient,
   ownerColor,
   memory,
   replyTarget,
@@ -31,6 +33,7 @@ export function QuickComposer({
   const [draft, setDraft] = useState(() => memory.drafts.get(id) ?? "");
   const [task, setTask] = useState(() => memory.pending.get(id));
   const transfers = memory.transfers;
+  const staged = useSyncExternalStore(transfers.subscribe, () => transfers.files(id));
   const progress = useSyncExternalStore(transfers.subscribe, () => transfers.get(id));
   const [picking, setPicking] = useState(false);
   const [sendingRich, setSendingRich] = useState(false);
@@ -152,32 +155,11 @@ export function QuickComposer({
     e.preventDefault();
     setFileError("");
     transfers.clear(id);
-    setPicking(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const dataUrl = typeof reader.result === "string" ? reader.result : "";
-        if (!dataUrl || !aliveRef.current) return;
-        const stagedPath = await parallelIpc.stagePastedImage(dataUrl);
-        if (!stagedPath || !aliveRef.current) return;
-        setPicking(false);
-        await transfers.send(id, route, [stagedPath], async (dest, path) => {
-          await parallelIpc.sendFile(dest, path, "");
-          window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
-        });
-      } catch {
-        if (aliveRef.current) setFileError(t("parallelFileFailed"));
-      } finally {
-        if (aliveRef.current) setPicking(false);
-      }
-    };
-    reader.onerror = () => {
-      if (aliveRef.current) {
-        setFileError(t("parallelFileFailed"));
-        setPicking(false);
-      }
-    };
-    reader.readAsDataURL(file);
+    if (file.size > 10 * 1024 * 1024) {
+      setFileError(t("parallelFileFailed"));
+      return;
+    }
+    transfers.paste(id, file);
   }
 
   async function attach(photo: boolean) {
@@ -190,11 +172,7 @@ export function QuickComposer({
         ? [await parallelIpc.pickImage()].filter((path): path is string => Boolean(path))
         : (await parallelIpc.pickFiles()).map(file => file.path);
       if (!paths.length || !aliveRef.current) return;
-      setPicking(false);
-      await transfers.send(id, route, paths, async (dest, path) => {
-        await parallelIpc.sendFile(dest, path, "");
-        window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
-      });
+      transfers.stage(id, paths);
     } catch {
       if (aliveRef.current) setFileError(t("parallelFileFailed"));
     } finally {
@@ -203,6 +181,27 @@ export function QuickComposer({
   }
 
   const busy = Boolean(task) || sendingFile;
+  function confirmFiles() {
+    if (!staged?.length || busy || transfers.files(id) !== staged) return;
+    setFileError("");
+    void transfers.send(id, route, [...staged], async (dest, path) => {
+      const image = transfers.image(path);
+      let filePath = path;
+      if (image) {
+        const data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = reader.onabort = () => reject(new Error("IMAGE_READ_FAILED"));
+          reader.readAsDataURL(image);
+        });
+        if (!transfers.image(path)) return;
+        filePath = await parallelIpc.stagePastedImage(data);
+        if (!transfers.image(path)) return;
+      }
+      await parallelIpc.sendFile(dest, filePath, "");
+      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
+    });
+  }
 
   return (
     <footer
@@ -212,6 +211,34 @@ export function QuickComposer({
         borderTop: "1px solid var(--border-subtle)",
       }}
     >
+      {staged?.length ? (
+        <div className="mb-2 rounded-xl px-3 py-2 text-xs" style={{ background: "var(--bg-sidebar)" }}>
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate" title={owner + " → " + recipient}>
+              {owner} → <strong>{recipient}</strong>
+            </span>
+            <button type="button" disabled={busy} onClick={confirmFiles} data-testid="quick-confirm-files"
+              className="shrink-0 rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50"
+              style={{ background: "var(--accent)", color: "white" }}>
+              {t("parallelConfirmFiles")} ({staged.length})
+            </button>
+          </div>
+          <div className="mt-1 max-h-24 overflow-auto">
+            {staged.map(path => (
+              <div className="flex items-center gap-2" key={path}>
+                {transfers.image(path) ? (
+                  <img src={path} className="h-10 w-10 rounded object-contain" alt="" />
+                ) : <Paperclip size={13} />}
+                <span className="min-w-0 flex-1 truncate" title={transfers.image(path)?.name ?? path}>
+                  {transfers.image(path)?.name ?? path.split(/[\\/]/).pop()}
+                </span>
+                <button type="button" disabled={busy} aria-label={t("cancel")} className="hover-menu rounded p-1"
+                  onClick={() => transfers.remove(id, path)}><X size={14} /></button>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
       {replyTarget && (
         <div
           className="mb-2 flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs"

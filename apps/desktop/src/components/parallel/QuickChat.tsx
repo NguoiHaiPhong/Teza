@@ -2,6 +2,7 @@ import type { RecalledMessageDisplayMode } from "../../utils/recalledDisplay";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { CheckCheck, ExternalLink, Loader2, RotateCcw, Upload } from "lucide-react";
+import { insideChat } from "../../domain/inboxTransfers";
 import { inboxTimeline } from "../../domain/inboxRecall";
 import { QuickComposer } from "./QuickComposer";
 import { QuickLightbox, ThreadAvatar } from "./QuickMedia";
@@ -64,6 +65,7 @@ export function QuickChat({
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [openingFileId, setOpeningFileId] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const dropArea = useRef<HTMLElement>(null);
   const [dragHover, setDragHover] = useState(false);
   const [lightbox, setLightbox] = useState<{ msgId: string; src: string; caption?: string; recalled: boolean; mode: RecalledMessageDisplayMode } | null>(null);
 
@@ -205,6 +207,12 @@ export function QuickChat({
           return;
         }
         const kind = event.payload.type;
+        if (event.payload.type !== "leave" && !insideChat(
+          event.payload.position, dropArea.current?.getBoundingClientRect(), window.devicePixelRatio,
+        )) {
+          setDragHover(false);
+          return;
+        }
         if (kind === "enter" || kind === "over") {
           setDragHover(true);
         } else if (kind === "leave") {
@@ -213,10 +221,7 @@ export function QuickChat({
           setDragHover(false);
           const paths = (event.payload.paths ?? []).filter(Boolean);
           if (!paths.length) return;
-          void memory.transfers.send(id, route, paths, async (dest, path) => {
-            await parallelIpc.sendFile(dest, path, "");
-            window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
-          });
+          memory.transfers.stage(id, paths);
         }
       })
       .then((fn) => {
@@ -321,7 +326,7 @@ export function QuickChat({
         : "";
 
   return (
-    <section className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <section ref={dropArea} data-testid="quick-drop-area" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {dragHover && (
         <div
           className="pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 backdrop-blur-[2px]"
@@ -332,7 +337,7 @@ export function QuickChat({
         >
           <Upload size={28} style={{ color: "var(--accent)" }} />
           <p className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-            Thả ảnh hoặc tệp để gửi bằng {owner}
+            {t("parallelDropDraft")}
           </p>
         </div>
       )}
@@ -567,6 +572,7 @@ export function QuickChat({
       </div>
 
       <QuickComposer
+        recipient={thread.title}
         route={route}
         owner={owner}
         ownerColor={ownerColor}

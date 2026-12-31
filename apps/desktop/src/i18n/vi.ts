@@ -49,6 +49,8 @@ export const vi = {
   parallelReplyingTo: "Đang trả lời",
   parallelAttachPhoto: "Gửi ảnh",
   parallelAttachFile: "Gửi tệp",
+  parallelDropDraft: "Thả để thêm vào bản nháp",
+  parallelConfirmFiles: "Gửi tệp",
   parallelSendingFile: "Đang gửi tệp…",
   parallelFileFailed: "Gửi tệp thất bại. Kiểm tra kết nối rồi thử lại.",
   parallelReactHeart: "Thả tim",
