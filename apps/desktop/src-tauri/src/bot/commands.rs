@@ -147,7 +147,7 @@ pub(crate) async fn bot_approve_draft(
     let lease = mgr.generation.read().await;
     let ticket = *lease;
     let cfg = mgr.config.lock().await.clone();
-    let draft = {
+    let (draft, lane) = {
         let mut drafts = mgr.pending_drafts.lock().await;
         let pos = drafts
             .iter()
@@ -156,17 +156,34 @@ pub(crate) async fn bot_approve_draft(
         if !cfg.enabled || cfg.emergency_stopped || cfg.profile_key != drafts[pos].profile_key {
             return Err("Bot đã dừng hoặc đã chuyển tài khoản.".into());
         }
-        drafts.remove(pos)
+        if drafts[pos].action != "react" {
+            if let Some(ref text) = edited_text {
+                if text.trim().is_empty() {
+                    return Err("Nội dung phản hồi không được để trống.".into());
+                }
+            }
+        }
+        let d = drafts.remove(pos);
+        let lane = mgr
+            .lanes
+            .lock()
+            .await
+            .entry(d.thread_id.clone())
+            .or_default()
+            .clone();
+        (d, lane)
     };
     drop(lease);
     let mut draft = draft;
     if let Some(text) = edited_text {
         draft.reply_text = text;
     }
+    // Serialize with any concurrent turn on the same thread to prevent false human takeover.
+    let _serial = lane.lock().await;
     let result = execute_send_reply(window.app_handle(), ticket, &draft).await;
     if let Err(err) = result {
-        let _lease = mgr.generation.read().await;
-        if mgr.config.lock().await.profile_key == draft.profile_key {
+        let current_gen = mgr.generation.read().await;
+        if *current_gen == ticket && mgr.config.lock().await.profile_key == draft.profile_key {
             let mut drafts = mgr.pending_drafts.lock().await;
             drafts.insert(0, draft);
             drafts.truncate(40);
@@ -368,13 +385,27 @@ pub(crate) async fn bot_seed_from_primary(
     require_main_unlocked(&window, &state)?;
     let lease = mgr.generation.read().await;
     let key = mgr.config.lock().await.profile_key.clone();
-    let plan = mgr.seed_preview.lock().await.take()
+    let plan = mgr
+        .seed_preview
+        .lock()
+        .await
+        .take()
         .ok_or("Hãy xem trước dữ liệu trước khi nạp.")?;
-    mgr.write_memory(&state.shared_root, &key, |mem| {
-        require_main_unlocked(&window, &state)?;
-        *mem = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), mem)?;
-        Ok(())
-    }).await?;
+    let write_res = mgr
+        .write_memory(&state.shared_root, &key, |mem| {
+            require_main_unlocked(&window, &state)?;
+            *mem = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), mem)?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = write_res {
+        // Restore preview if token/epoch was still current and write failed transiently.
+        let mut slot = mgr.seed_preview.lock().await;
+        if slot.is_none() {
+            *slot = Some(plan);
+        }
+        return Err(err);
+    }
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &key);
     Ok(plan.preview.counts)
 }

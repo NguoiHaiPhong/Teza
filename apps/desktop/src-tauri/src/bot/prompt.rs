@@ -1,6 +1,7 @@
 //! Sandboxed Bot AI prompt builder, structured JSON decision parser, `agy` ACP invoker,
 //! and dry-run simulation entry point (ZERO MCP tools, DENY-ALL permissions).
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Instant;
 use zalo_core::ai::{
@@ -11,6 +12,7 @@ use zalo_core::antigravity_acp::{AcpPermissionCallback, AcpPermissionDecision};
 
 use crate::AppState;
 
+use super::ai_source::ResolvedAiService;
 use super::guard::detect_handoff_keyword;
 use super::knowledge::{format_knowledge_hits_for_prompt, search_knowledge_dir};
 use super::memory::{build_memory_context, now_ms};
@@ -20,10 +22,19 @@ use super::types::{
 use super::web_search::{format_web_hits_for_prompt, needs_web_search, search_web_snippets};
 use super::BotManager;
 
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct ParsedBotDecision {
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub action: String,
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub reply_text: String,
     pub emoji: Option<String>,
     pub handoff_reason: Option<String>,
@@ -44,20 +55,57 @@ impl Default for ParsedBotDecision {
     }
 }
 
+/// Deterministic, collision-free 36-char ACP session slug (`<= MAX_SESSION_SLUG_LEN = 48`)
+/// that strictly isolates `(ai_owner, profile_key, thread_id)` across concurrent turns.
+pub(crate) fn bot_session_slug(ai_owner: &str, profile_key: &str, thread_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ai_owner.as_bytes());
+    hasher.update([0]);
+    hasher.update(profile_key.as_bytes());
+    hasher.update([0]);
+    hasher.update(thread_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(36);
+    out.push_str("bot-");
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn strip_code_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(without_tail) = rest.strip_suffix("```") {
+            let after_lang = match without_tail.find('\n') {
+                Some(nl) if without_tail[..nl].trim().chars().all(|c| c.is_ascii_alphanumeric()) => {
+                    &without_tail[nl + 1..]
+                }
+                _ => without_tail,
+            };
+            return after_lang.trim();
+        }
+    }
+    trimmed
+}
+
 pub(crate) fn parse_bot_decision(raw: &str) -> ParsedBotDecision {
     // Never turn an exception, a truncated object or internal notes into a public reply.
-    let text = raw.trim();
-    let body = text.strip_prefix("```json").or_else(|| text.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```")).unwrap_or(text).trim();
+    let body = strip_code_fence(raw);
     let Ok(mut decision) = serde_json::from_str::<ParsedBotDecision>(body) else {
         return ParsedBotDecision::default();
     };
     decision.action = decision.action.trim().to_ascii_lowercase();
     decision.reply_text = decision.reply_text.trim().to_owned();
     match decision.action.as_str() {
-        "reply" | "quote_reply" if !decision.reply_text.is_empty() && decision.reply_text.chars().count() <= 1800 => {
+        "reply" | "quote_reply"
+            if !decision.reply_text.is_empty() && decision.reply_text.chars().count() <= 1800 =>
+        {
             // Preserve optional display metadata. Dispatch performs exactly one action.
-            decision.emoji = decision.emoji.filter(|s| matches!(s.as_str(), "👍" | "❤️" | "😆" | "😮"));
+            decision.emoji = decision
+                .emoji
+                .filter(|s| matches!(s.as_str(), "👍" | "❤️" | "😆" | "😮"));
         }
         "react" if matches!(decision.emoji.as_deref(), Some("👍" | "❤️" | "😆" | "😮")) => {
             decision.reply_text.clear();
@@ -124,20 +172,25 @@ LUÔN trả về DUY NHẤT một khối JSON hợp lệ (không markdown bao ng
     )
 }
 
+pub(crate) async fn shutdown_bot_session(state: &AppState, session_slug: &str) {
+    state.antigravity_acp.shutdown_session(session_slug).await;
+    state.zeroclaw_acp.shutdown_session(session_slug).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_sandboxed_ai(
     state: &AppState,
-    base_cfg: AiConfig,
+    service: ResolvedAiService,
     system_prompt: String,
     user_prompt: &str,
     (preferred_model, fallback_model): (&str, &str),
     session_slug: &str,
     cancel: &AiCancelToken,
 ) -> Result<(String, String), String> {
-    super::ai_source::configured(&base_cfg)?;
-    let relay = state.relay_cfg.lock().await.clone();
+    super::ai_source::configured(&service.config)?;
 
     // Always force fully isolated sandboxed config for Bot turns: ZERO MCP tools, DENY all system permissions.
-    let mut cfg: AiConfig = base_cfg;
+    let mut cfg: AiConfig = service.config;
     cfg.teza_access_level = TezaAccessLevel::Isolated;
     cfg.system_access_level = SystemAccessLevel::Safe;
     cfg.zeroclaw_safe_tools = false;
@@ -167,8 +220,8 @@ pub(crate) async fn invoke_sandboxed_ai(
         cfg.model = model_name;
         match ai_chat_stream_session_with_backends(
             &cfg,
-            &relay,
-            Some(&state.shared_root),
+            &service.relay,
+            Some(&service.root),
             Some(&state.zeroclaw_acp),
             Some(&state.antigravity_acp),
             session_slug,
@@ -210,7 +263,8 @@ pub(crate) async fn run_simulation(
     let memory_used = !memory_ctx.is_empty();
 
     let service = super::ai_source::resolve(state, profiles, &cfg).await?;
-    let allow_web = cfg.web_search_enabled && role.allow_web_search
+    let allow_web = cfg.web_search_enabled
+        && role.allow_web_search
         && req.allow_web_search.unwrap_or(true);
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &req.message_text, 4);
     let knowledge_sources: Vec<String> = kb_hits.iter().map(|h| h.source_file.clone()).collect();
@@ -240,7 +294,11 @@ pub(crate) async fn run_simulation(
     let web_sources: Vec<String> = web_hits.iter().map(|h| h.title.clone()).collect();
 
     let system_prompt = build_bot_system_prompt(
-        if cfg.bot_name.is_empty() { "Trợ lý Teza" } else { &cfg.bot_name },
+        if cfg.bot_name.is_empty() {
+            "Trợ lý Teza"
+        } else {
+            &cfg.bot_name
+        },
         &role,
         req.is_group,
         &req.thread_title,
@@ -283,16 +341,20 @@ pub(crate) async fn run_simulation(
         return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
     }
     let cancel = AiCancelToken::new();
-    let (raw_text, model_used) = invoke_sandboxed_ai(
+    let sim_slug = format!("bot-sim-{}", now_ms());
+    let invoke_res = invoke_sandboxed_ai(
         state,
         service,
         system_prompt,
         &user_prompt,
         (preferred, fallback),
-        &format!("bot-sim-{}", now_ms()),
+        &sim_slug,
         &cancel,
     )
-    .await?;
+    .await;
+    // Always shut down ephemeral simulation ACP process to prevent child process leaks.
+    shutdown_bot_session(state, &sim_slug).await;
+    let (raw_text, model_used) = invoke_res?;
 
     if *mgr.generation.read().await != generation {
         return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
@@ -318,12 +380,23 @@ mod tests {
 
     #[test]
     fn parses_structured_json_and_fenced_fallback_decisions() {
-        let fenced = "```json\n{\"action\":\"quote_reply\",\"replyText\":\"Dạ sản phẩm còn hàng ạ!\",\"emoji\":\"👍\",\"styleNote\":\"lịch sự\"}\n```";
+        let fenced = "```JSON\n{\"action\":\"quote_reply\",\"replyText\":\"Dạ sản phẩm còn hàng ạ!\",\"emoji\":\"👍\",\"styleNote\":\"lịch sự\"}\n```";
         let d = parse_bot_decision(fenced);
         assert_eq!(d.action, "quote_reply");
         assert_eq!(d.reply_text, "Dạ sản phẩm còn hàng ạ!");
         assert_eq!(d.emoji.as_deref(), Some("👍"));
         assert_eq!(d.style_note.as_deref(), Some("lịch sự"));
+
+        // JSON null replyText on handoff/react must NOT silently downgrade to ignore.
+        let handoff = r#"{"action":"handoff","replyText":null,"handoffReason":"Khách đòi hoàn tiền"}"#;
+        let h = parse_bot_decision(handoff);
+        assert_eq!(h.action, "handoff");
+        assert_eq!(h.handoff_reason.as_deref(), Some("Khách đòi hoàn tiền"));
+
+        let react = r#"{"action":"react","replyText":null,"emoji":"👍"}"#;
+        let r = parse_bot_decision(react);
+        assert_eq!(r.action, "react");
+        assert_eq!(r.emoji.as_deref(), Some("👍"));
 
         let plain = parse_bot_decision("Chào bạn, mình có thể giúp gì?");
         assert_eq!(plain.action, "ignore");
@@ -340,8 +413,21 @@ mod tests {
             r#"{"action":"react","emoji":"not supported"}"#,
         ] {
             let result = parse_bot_decision(input);
-            assert_eq!(result.action,"ignore");
+            assert_eq!(result.action, "ignore");
             assert!(result.reply_text.is_empty());
         }
+    }
+
+    #[test]
+    fn session_slugs_stay_under_48_chars_and_isolate_long_accounts_and_threads() {
+        let acc_a = "account-04b85b72b671ef8281443eb3257f4cb5";
+        let acc_b = "account-99a12c34d567ef890123456789abcdef";
+        let s1 = bot_session_slug(acc_a, acc_b, "thread-111");
+        let s2 = bot_session_slug(acc_a, acc_b, "thread-222");
+        let s3 = bot_session_slug("home", acc_a, "thread-111");
+        assert_eq!(s1.len(), 36);
+        assert!(s1.len() <= 48);
+        assert_ne!(s1, s2);
+        assert_ne!(s1, s3);
     }
 }

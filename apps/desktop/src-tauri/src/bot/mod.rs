@@ -31,6 +31,7 @@ pub(crate) struct BotManager {
     pub(crate) generation: tokio::sync::RwLock<u64>,
     check_lock: Mutex<()>,
     restore_on_start: bool,
+    pub(crate) restore_pending_unlock: std::sync::atomic::AtomicBool,
     restore_error: Mutex<Option<String>>,
     pub(crate) config: Mutex<BotConfig>,
     pub(crate) seed_preview: Mutex<Option<seed_plan::Plan>>,
@@ -60,6 +61,7 @@ impl BotManager {
             generation: Default::default(),
             check_lock: Mutex::new(()),
             restore_on_start,
+            restore_pending_unlock: std::sync::atomic::AtomicBool::new(false),
             restore_error: Mutex::default(),
             config: Mutex::new(cfg),
             seed_preview: Mutex::default(),
@@ -160,6 +162,8 @@ impl BotManager {
             return result;
         }
         *generation += 1;
+        self.restore_pending_unlock
+            .store(false, std::sync::atomic::Ordering::Release);
         self.restore_error.lock().await.take();
         self.seed_preview.lock().await.take();
         self.cancel_all_in_flight().await;
