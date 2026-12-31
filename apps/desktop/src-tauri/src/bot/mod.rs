@@ -30,6 +30,7 @@ pub(crate) struct BotManager {
     pub(crate) config: Mutex<BotConfig>,
     pub(crate) seed_preview: Mutex<Option<seed_plan::Plan>>,
     pub(crate) memory: Mutex<BotMemoryStore>,
+    memory_writer: Mutex<()>,
     pub(crate) guard: Mutex<GuardState>,
     pub(crate) pending_drafts: Mutex<Vec<BotPendingDraft>>,
     pub(crate) handoffs: Mutex<Vec<BotHandoffAlert>>,
@@ -53,6 +54,7 @@ impl BotManager {
             config: Mutex::new(cfg),
             seed_preview: Mutex::default(),
             memory: Mutex::new(mem),
+            memory_writer: Mutex::default(),
             guard: Mutex::new(GuardState::default()),
             pending_drafts: Mutex::new(Vec::new()),
             handoffs: Mutex::new(Vec::new()),
@@ -65,6 +67,27 @@ impl BotManager {
             debounce_seq: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    // Callers hold the generation lease through publication. Readers see the
+    // previous committed snapshot while the single writer persists a new one.
+    pub(crate) async fn write_memory(
+        &self,
+        root: &Path,
+        profile: &str,
+        change: impl FnOnce(&mut BotMemoryStore) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _writer = self.memory_writer.lock().await;
+        self.require_memory_owner(profile).await?;
+        let mut next = self.memory.lock().await.clone();
+        change(&mut next)?;
+        let root = root.to_path_buf();
+        let owner = profile.to_owned();
+        let committed = tokio::task::spawn_blocking(move || storage::save_memory(&root, &owner, next))
+            .await
+            .map_err(|e| e.to_string())??;
+        *self.memory.lock().await = committed;
+        Ok(())
     }
 
     pub(crate) async fn require_memory_owner(&self, expected: &str) -> Result<(), String> {
@@ -162,6 +185,37 @@ pub(crate) fn on_profile_dirty_event(app: &AppHandle, slot: &str) {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn memory_writes_are_serialized_and_failed_edits_never_become_visible() {
+        let dir = std::env::temp_dir().join(format!("bot-writes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = BotManager::new(&dir);
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            manager.config.lock().await.profile_key = "A".into();
+            let add = |id: &'static str| move |mem: &mut BotMemoryStore| {
+                mem.contacts.insert(id.into(), types::BotContactProfile {
+                    sender_id: id.into(), ..Default::default()
+                });
+                Ok(())
+            };
+            let (a, b) = tokio::join!(
+                manager.write_memory(&dir, "A", add("first")),
+                manager.write_memory(&dir, "A", add("second")),
+            );
+            a.unwrap();
+            b.unwrap();
+            let committed = load_memory(&dir, "A");
+            assert_eq!(committed.contacts.len(), 2);
+            assert!(manager.write_memory(&dir, "B", add("other")).await.is_err());
+            let invalid = dir.join("file");
+            std::fs::write(&invalid, b"file").unwrap();
+            assert!(manager.write_memory(&invalid, "A", add("failed")).await.is_err());
+            assert_eq!(*manager.memory.lock().await, committed);
+            assert_eq!(load_memory(&dir, "A"), committed);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn switching_and_stopping_retire_outstanding_tickets() {

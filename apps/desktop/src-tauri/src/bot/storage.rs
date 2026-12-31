@@ -185,9 +185,8 @@ pub(crate) fn load_memory(shared_root: &Path, profile_key: &str) -> BotMemorySto
 pub(crate) fn save_memory(
     shared_root: &Path,
     profile_key: &str,
-    store: &BotMemoryStore,
-) -> Result<(), String> {
-    let mut bounded = store.clone();
+    mut bounded: BotMemoryStore,
+) -> Result<BotMemoryStore, String> {
     while bounded.contacts.len() > MAX_CONTACTS {
         if let Some(oldest) = bounded
             .contacts
@@ -217,7 +216,7 @@ pub(crate) fn save_memory(
     let file = format!("memory_{}.json", safe_slot_token(profile_key));
     let bytes = serde_json::to_vec_pretty(&bounded).map_err(|e| e.to_string())?;
     write_private_atomic(&dir.join(file), &bytes).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(bounded)
 }
 
 pub(crate) fn load_activity(shared_root: &Path, profile_key: &str) -> Vec<BotActivityEntry> {
@@ -279,7 +278,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        save_memory(&temp, "account-abc", &mem).unwrap();
+        save_memory(&temp, "account-abc", mem).unwrap();
         let reloaded = load_memory(&temp, "account-abc");
         assert_eq!(reloaded.contacts.get("u1").unwrap().display_name, "Anh Hùng");
 

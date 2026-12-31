@@ -9,9 +9,7 @@ use crate::{file_dialog, runtime, AppState};
 use super::memory::{list_primary_seed_candidates, now_ms, seed_from_primary};
 use super::prompt::run_simulation;
 use super::runner::execute_send_reply;
-use super::storage::{
-    sanitize_contact, sanitize_topic, save_memory,
-};
+use super::storage::{sanitize_contact, sanitize_topic};
 use super::types::{
     BotConfig, BotContactProfile, BotMemoryStats, BotMemoryStore, BotPrimarySeedCandidate,
     BotProfileThreadOption, BotSeedFromPrimaryRequest, BotSeedResult, BotSimulateRequest,
@@ -231,15 +229,15 @@ pub(crate) async fn bot_upsert_contact_memory(
 ) -> Result<BotContactProfile, String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
-    mgr.require_memory_owner(&profile_key).await?;
     profile.updated_ts = now_ms();
     let clean = sanitize_contact(profile);
     if clean.sender_id.is_empty() {
         return Err("Thiếu mã người dùng (senderId).".into());
     }
-    let mut mem = mgr.memory.lock().await;
-    mem.contacts.insert(clean.sender_id.clone(), clean.clone());
-    save_memory(&state.shared_root, &profile_key, &mem)?;
+    mgr.write_memory(&state.shared_root, &profile_key, |mem| {
+        mem.contacts.insert(clean.sender_id.clone(), clean.clone());
+        Ok(())
+    }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(clean)
 }
@@ -254,10 +252,10 @@ pub(crate) async fn bot_delete_contact_memory(
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
-    mgr.require_memory_owner(&profile_key).await?;
-    let mut mem = mgr.memory.lock().await;
-    mem.contacts.remove(sender_id.trim());
-    save_memory(&state.shared_root, &profile_key, &mem)?;
+    mgr.write_memory(&state.shared_root, &profile_key, |mem| {
+        mem.contacts.remove(sender_id.trim());
+        Ok(())
+    }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(())
 }
@@ -272,15 +270,15 @@ pub(crate) async fn bot_upsert_topic_memory(
 ) -> Result<BotTopicMemory, String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
-    mgr.require_memory_owner(&profile_key).await?;
     topic.updated_ts = now_ms();
     let clean = sanitize_topic(topic);
     if clean.thread_id.is_empty() {
         return Err("Thiếu mã hội thoại (threadId).".into());
     }
-    let mut mem = mgr.memory.lock().await;
-    mem.topics.insert(clean.thread_id.clone(), clean.clone());
-    save_memory(&state.shared_root, &profile_key, &mem)?;
+    mgr.write_memory(&state.shared_root, &profile_key, |mem| {
+        mem.topics.insert(clean.thread_id.clone(), clean.clone());
+        Ok(())
+    }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(clean)
 }
@@ -295,10 +293,10 @@ pub(crate) async fn bot_delete_topic_memory(
 ) -> Result<(), String> {
     require_main_unlocked(&window, &state)?;
     let _lease = mgr.generation.read().await;
-    mgr.require_memory_owner(&profile_key).await?;
-    let mut mem = mgr.memory.lock().await;
-    mem.topics.remove(thread_id.trim());
-    save_memory(&state.shared_root, &profile_key, &mem)?;
+    mgr.write_memory(&state.shared_root, &profile_key, |mem| {
+        mem.topics.remove(thread_id.trim());
+        Ok(())
+    }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &profile_key);
     Ok(())
 }
@@ -354,12 +352,11 @@ pub(crate) async fn bot_seed_from_primary(
     let key = mgr.config.lock().await.profile_key.clone();
     let plan = mgr.seed_preview.lock().await.take()
         .ok_or("Hãy xem trước dữ liệu trước khi nạp.")?;
-    let mut mem = mgr.memory.lock().await;
-    require_main_unlocked(&window, &state)?;
-    let next = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), &mem)?;
-    save_memory(&state.shared_root, &key, &next)?;
-    *mem = next;
-    drop(mem);
+    mgr.write_memory(&state.shared_root, &key, |mem| {
+        require_main_unlocked(&window, &state)?;
+        *mem = plan.reviewed(&token, &key, *lease, state.account.current_epoch(), mem)?;
+        Ok(())
+    }).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &key);
     Ok(plan.preview.counts)
 }

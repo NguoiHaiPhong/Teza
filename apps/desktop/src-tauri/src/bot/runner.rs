@@ -16,7 +16,7 @@ use super::memory::{
 };
 use super::ocr_helper::extract_ocr_text_from_data_url;
 use super::prompt::{build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role};
-use super::storage::{save_activity, save_memory};
+use super::storage::save_activity;
 use super::types::{
     BotActivityEntry, BotHandoffAlert, BotPendingDraft, BotReplyMode, BotRoleKind,
 };
@@ -287,18 +287,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
     }).collect();
 
-    // Never learn a private contact profile from a group turn.
-    if kind != "group" {
-        let mut mem = mgr.memory.lock().await;
-        let texts: Vec<String> = new_incoming
-            .iter()
-            .map(|m| m.text.clone())
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        update_contact_observation(&mut mem, &sender_id, &sender_name, &texts, None);
-        let _ = save_memory(&state.shared_root, &slot, &mem);
-    }
-
     // Immediate keyword handoff check
     if let Some(kw) = detect_handoff_keyword(&combined_text, &role) {
         let reason = format!("Từ khóa yêu cầu người thật: {kw}");
@@ -466,28 +454,42 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     if parsed.action == "react" && !role.allow_reactions {
         parsed = Default::default();
     }
-    if kind == "group" { parsed.style_note = None; }
-    if parsed.style_note.is_some() || parsed.topic_note.is_some() {
-        let mut mem = mgr.memory.lock().await;
-        if parsed.style_note.is_some() {
-            update_contact_observation(
-                &mut mem,
-                &sender_id,
-                &sender_name,
-                &[],
-                parsed.style_note.as_deref(),
-            );
+    // Persist the observed style and AI notes together after validating the turn.
+    // Never copy a group's style note into a private profile.
+    let learn_contact = kind != "group" && parsed.action != "ignore";
+    if learn_contact || parsed.topic_note.is_some() {
+        let result = mgr.write_memory(&state.shared_root, &slot, |mem| {
+            if learn_contact {
+                let texts: Vec<_> = new_incoming.iter()
+                    .filter(|m| !m.text.trim().is_empty())
+                    .map(|m| m.text.clone()).collect();
+                update_contact_observation(
+                    mem, &sender_id, &sender_name, &texts, parsed.style_note.as_deref(),
+                );
+            }
+            if parsed.topic_note.is_some() {
+                update_topic_observation(
+                    mem, &thread_id, &thread_title, parsed.topic_note.as_deref(),
+                    new_incoming.len() as u32,
+                );
+            }
+            Ok(())
+        }).await;
+        if result.is_err() {
+            mgr.push_activity(&app, &slot, BotActivityEntry {
+                id: format!("act-mem-{}", now_ms()),
+                ts: now_ms(),
+                thread_id: thread_id.clone(),
+                thread_title: thread_title.clone(),
+                sender_name: sender_name.clone(),
+                role_name: role.name.clone(),
+                action: "error".into(),
+                status: "failed".into(),
+                preview: "Không lưu được bộ nhớ Bot".into(),
+                detail: "Kiểm tra dung lượng và quyền ghi dữ liệu.".into(),
+                latency_ms,
+            }).await;
         }
-        if parsed.topic_note.is_some() {
-            update_topic_observation(
-                &mut mem,
-                &thread_id,
-                &thread_title,
-                parsed.topic_note.as_deref(),
-                new_incoming.len() as u32,
-            );
-        }
-        let _ = save_memory(&state.shared_root, &slot, &mem);
     }
 
     if parsed.action == "ignore" {
