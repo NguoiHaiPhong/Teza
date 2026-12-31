@@ -49,6 +49,10 @@ export function useWindowEvents({
     void getCurrentWebview()
       .onDragDropEvent(async (event) => {
         if (!active) return;
+        if (document.querySelector('[data-parallel="open"]')) {
+          setDragHover(false);
+          return;
+        }
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setDragHover(true);

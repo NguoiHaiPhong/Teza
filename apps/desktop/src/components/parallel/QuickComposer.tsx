@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ImagePlus, Loader2, Paperclip, Reply, SendHorizontal, X } from "lucide-react";
+import { ImagePlus, Loader2, Paperclip, Reply, SendHorizontal, Smile, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { routeId, type InboxMemory, type Message, type Route } from "../../domain/parallel";
+import type { GifItem, StickerItem } from "../../types";
 import { parallelIpc } from "../../infrastructure/ipc/parallel";
 import { isImeComposingEvent } from "../../utils/searchNormalize";
+import { QuickPickerPopover } from "./QuickPickerPopover";
 
 type Props = {
   route: Route;
@@ -31,8 +33,40 @@ export function QuickComposer({
   const transfers = memory.transfers;
   const progress = useSyncExternalStore(transfers.subscribe, () => transfers.get(id));
   const [picking, setPicking] = useState(false);
-  const sendingFile = picking || Boolean(progress && !progress.failed);
+  const [sendingRich, setSendingRich] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const emojiPopoverRef = useRef<HTMLDivElement>(null);
+  const sendingFile = picking || sendingRich || Boolean(progress && !progress.failed);
   const [fileError, setFileError] = useState("");
+
+  useEffect(() => {
+    if (!emojiOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (emojiPopoverRef.current && !emojiPopoverRef.current.contains(e.target as Node)) {
+        setEmojiOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [emojiOpen]);
+
+  function insertEmoji(emoji: string) {
+    const el = textareaRef.current;
+    const start = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + emoji + draft.slice(end);
+    setDraft(next);
+    if (next) memory.drafts.set(id, next);
+    else memory.drafts.delete(id);
+    setEmojiOpen(false);
+    window.requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        const pos = start + emoji.length;
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  }
 
   useEffect(() => {
     aliveRef.current = true;
@@ -75,6 +109,75 @@ export function QuickComposer({
         window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
       }
     });
+  }
+
+  async function handleSendSticker(item: StickerItem) {
+    if (task || sendingFile) return;
+    setFileError("");
+    setEmojiOpen(false);
+    setSendingRich(true);
+    try {
+      await parallelIpc.sendSticker(route, item);
+      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
+    } catch {
+      if (aliveRef.current) setFileError(t("parallelFailed"));
+    } finally {
+      if (aliveRef.current) setSendingRich(false);
+    }
+  }
+
+  async function handleSendGif(item: GifItem) {
+    if (task || sendingFile) return;
+    setFileError("");
+    setEmojiOpen(false);
+    setSendingRich(true);
+    try {
+      await parallelIpc.sendGif(route, item);
+      window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: route.key }));
+    } catch {
+      if (aliveRef.current) setFileError(t("parallelFailed"));
+    } finally {
+      if (aliveRef.current) setSendingRich(false);
+    }
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    if (task || sendingFile) return;
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgItem = items.find(
+      (it) => it.kind === "file" && it.type.startsWith("image/") && it.type !== "image/svg+xml",
+    );
+    const file = imgItem?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    setFileError("");
+    transfers.clear(id);
+    setPicking(true);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = typeof reader.result === "string" ? reader.result : "";
+        if (!dataUrl || !aliveRef.current) return;
+        const stagedPath = await parallelIpc.stagePastedImage(dataUrl);
+        if (!stagedPath || !aliveRef.current) return;
+        setPicking(false);
+        await transfers.send(id, route, [stagedPath], async (dest, path) => {
+          await parallelIpc.sendFile(dest, path, "");
+          window.dispatchEvent(new CustomEvent("teza-inbox-sent", { detail: dest.key }));
+        });
+      } catch {
+        if (aliveRef.current) setFileError(t("parallelFileFailed"));
+      } finally {
+        if (aliveRef.current) setPicking(false);
+      }
+    };
+    reader.onerror = () => {
+      if (aliveRef.current) {
+        setFileError(t("parallelFileFailed"));
+        setPicking(false);
+      }
+    };
+    reader.readAsDataURL(file);
   }
 
   async function attach(photo: boolean) {
@@ -141,24 +244,14 @@ export function QuickComposer({
         </div>
       )}
 
-      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-        <span className="inline-flex min-w-0 items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
-          <span
-            className="h-2 w-2 shrink-0 rounded-full"
-            style={{ background: ownerColor }}
-          />
-          <span>{t("parallelFrom")}</span>
-          <b className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
-            {owner}
-          </b>
-        </span>
-        {sendingFile && (
+      {sendingFile && (
+        <div className="mb-2 flex items-center justify-end text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--accent)" }}>
             <Loader2 size={12} className="animate-spin" />
             {t("parallelSendingFile")} {progress && `${progress.done}/${progress.total}`}
           </span>
-        )}
-      </div>
+        </div>
+      )}
 
       {(memory.errors.has(id) || fileError || progress?.failed) && (
         <p role="alert" className="mb-2 text-xs" style={{ color: "var(--danger-text)" }}>
@@ -169,12 +262,34 @@ export function QuickComposer({
       )}
 
       <div
-        className="flex items-end gap-1.5 rounded-2xl p-1.5"
+        className="relative flex items-end gap-1.5 rounded-2xl p-1.5"
         style={{
           background: "var(--bg-sidebar)",
           border: "1px solid var(--border-subtle)",
         }}
       >
+        <div ref={emojiPopoverRef} className="relative shrink-0">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setEmojiOpen((v) => !v)}
+            title="Emoji"
+            aria-label="Emoji"
+            className="hover-menu flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-45"
+            style={{ color: emojiOpen ? "var(--accent)" : "var(--text-secondary)" }}
+          >
+            <Smile size={18} />
+          </button>
+          {emojiOpen && (
+            <QuickPickerPopover
+              route={route}
+              busy={busy}
+              onSelectEmoji={insertEmoji}
+              onSendSticker={handleSendSticker}
+              onSendGif={handleSendGif}
+            />
+          )}
+        </div>
         <button
           type="button"
           disabled={busy}
@@ -205,6 +320,7 @@ export function QuickComposer({
           readOnly={busy}
           maxLength={4000}
           rows={1}
+          onPaste={handlePaste}
           className="composer-input-text max-h-32 min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-2 py-2 leading-6 outline-none"
           style={{ color: "var(--text-primary)" }}
           onChange={(e) => {
@@ -216,6 +332,12 @@ export function QuickComposer({
             e.currentTarget.style.height = `${Math.min(128, Math.max(36, e.currentTarget.scrollHeight))}px`;
           }}
           onKeyDown={(e) => {
+            if (e.key === "Escape" && emojiOpen) {
+              e.preventDefault();
+              e.stopPropagation();
+              setEmojiOpen(false);
+              return;
+            }
             if (e.key === "Escape" && replyTarget) {
               e.preventDefault();
               e.stopPropagation();
@@ -237,6 +359,14 @@ export function QuickComposer({
             }
           }}
         />
+        <span
+          className="mb-1.5 hidden max-w-[110px] shrink-0 items-center gap-1 truncate rounded-full px-2 py-1 text-[10.5px] font-medium sm:inline-flex"
+          title={`${t("parallelFrom")} ${owner}`}
+          style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" }}
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: ownerColor }} />
+          <span className="truncate">{owner}</span>
+        </span>
         <button
           type="button"
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-40"

@@ -93,6 +93,51 @@ pub(crate) enum Query {
         #[serde(default)]
         thumb: bool,
     },
+    Audio {
+        epoch: u64,
+        thread: String,
+        msg_id: String,
+    },
+    OpenFile {
+        epoch: u64,
+        thread: String,
+        msg_id: String,
+        #[serde(default)]
+        open: bool,
+    },
+    Recall {
+        epoch: u64,
+        thread: String,
+        msg_id: String,
+    },
+    Stickers {
+        #[serde(default)]
+        keyword: Option<String>,
+    },
+    SendSticker {
+        epoch: u64,
+        thread: String,
+        sticker_id: u64,
+        cate_id: u64,
+        sticker_type: u64,
+    },
+    Gifs {
+        #[serde(default)]
+        keyword: String,
+    },
+    SendGif {
+        epoch: u64,
+        thread: String,
+        gif_url: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        preview_url: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -584,6 +629,106 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             let data_url = load_message_media_data_url(&s, &thread, &msg_id, thumb).await?;
             json!({"dataUrl": data_url})
         }
+        Query::Audio {
+            epoch,
+            thread,
+            msg_id,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            let data_url = load_message_audio_data_url(&s, &thread, &msg_id).await?;
+            json!({"dataUrl": data_url})
+        }
+        Query::OpenFile {
+            epoch,
+            thread,
+            msg_id,
+            open,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            check_headless_unlocked(app)?;
+            download_and_open_parallel_file(&s, &thread, &msg_id, open).await?
+        }
+        Query::Recall {
+            epoch,
+            thread,
+            msg_id,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            check_headless_unlocked(app)?;
+            chat::message_recall(app.clone(), app.state(), thread, msg_id)
+                .await
+                .map_err(|_| "RECALL_FAILED")?;
+            json!({"recalled": true})
+        }
+        Query::Stickers { keyword } => {
+            let kw = keyword.as_deref().map(str::trim).unwrap_or("");
+            let mut items = if kw.is_empty() {
+                chat::stickers_list(app.state()).await?
+            } else {
+                chat::stickers_search(app.clone(), app.state(), kw.to_owned()).await?
+            };
+            items.truncate(60);
+            json!({"items": items})
+        }
+        Query::SendSticker {
+            epoch,
+            thread,
+            sticker_id,
+            cate_id,
+            sticker_type,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            check_headless_unlocked(app)?;
+            let msg = chat::message_send_sticker(
+                app.clone(),
+                app.state(),
+                thread,
+                sticker_id,
+                cate_id,
+                sticker_type,
+            )
+            .await
+            .map_err(|_| "SEND_FAILED")?;
+            json!({"id": msg.msg_id})
+        }
+        Query::Gifs { keyword } => {
+            let mut items = chat::gifs_search(app.state(), keyword.trim().to_owned()).await?;
+            items.truncate(36);
+            json!({"items": items})
+        }
+        Query::SendGif {
+            epoch,
+            thread,
+            gif_url,
+            title,
+            preview_url,
+            width,
+            height,
+        } => {
+            require_epoch(current, epoch)?;
+            check_thread(&s, &thread).await?;
+            check_headless_unlocked(app)?;
+            let msg = chat::message_send_gif(
+                app.clone(),
+                app.state(),
+                thread,
+                gif_url,
+                title,
+                None,
+                None,
+                None,
+                width,
+                height,
+                preview_url,
+            )
+            .await
+            .map_err(|_| "SEND_FAILED")?;
+            json!({"id": msg.msg_id})
+        }
     };
     if session_epoch(app).await? != current {
         return Err(STALE.into());
@@ -661,6 +806,303 @@ async fn load_message_media_data_url(
         }
     }
     Err("MEDIA_UNAVAILABLE".into())
+}
+
+fn sniff_audio_mime(bytes: &[u8], fallback: &str) -> &'static str {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "audio/mp4";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return "audio/ogg";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"RIFF" && bytes.len() >= 12 && &bytes[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"\x1a\x45\xdf\xa3" {
+        return "audio/webm";
+    }
+    if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
+        return "audio/mpeg";
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0 {
+        return "audio/aac";
+    }
+    let low = fallback.trim().to_ascii_lowercase();
+    if low.contains("ogg") {
+        "audio/ogg"
+    } else if low.contains("wav") {
+        "audio/wav"
+    } else if low.contains("webm") {
+        "audio/webm"
+    } else if low.contains("mpeg") || low.contains("mp3") {
+        "audio/mpeg"
+    } else if low.contains("aac") {
+        "audio/aac"
+    } else {
+        "audio/mp4"
+    }
+}
+
+async fn load_message_audio_data_url(
+    s: &AppState,
+    thread: &str,
+    msg_id: &str,
+) -> Result<String, String> {
+    let msg = {
+        let store = s.store.lock().await;
+        store
+            .get_message_by_ids(thread, msg_id, None)
+            .map_err(|_| "MEDIA_UNAVAILABLE")?
+            .ok_or("MEDIA_UNAVAILABLE")?
+    };
+    if !retained(&msg) {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+    let url = msg
+        .attachment_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or("MEDIA_UNAVAILABLE")?;
+
+    let vault = s.media_vault.read().await.clone();
+    if let Ok(Some(obj)) = vault.lookup_local_by_url(&s.store, url).await {
+        if obj.size_bytes > 0 && (obj.size_bytes as usize) <= MAX_PARALLEL_MEDIA_BYTES {
+            let end = obj.size_bytes.saturating_sub(1);
+            if let Ok(bytes) = vault.read_range(&obj, 0, end).await {
+                let mime = sniff_audio_mime(&bytes, &obj.mime);
+                return Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)));
+            }
+        }
+    }
+    if msg.is_recalled {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+    let sess_snapshot = {
+        let sess = s.session.lock().await;
+        sess.clone_shallow()
+    };
+    let (bytes, raw_mime) = sess_snapshot
+        .download_media_bytes(url, MAX_PARALLEL_MEDIA_BYTES)
+        .await
+        .map_err(|_| "MEDIA_UNAVAILABLE")?;
+    if bytes.is_empty() {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+    let mime = sniff_audio_mime(&bytes, &raw_mime);
+    Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)))
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> std::path::PathBuf {
+    let base = dir.join(filename);
+    if !base.exists() {
+        return base;
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = base.extension().and_then(|e| e.to_str());
+    for i in 1..=200 {
+        let candidate = match ext {
+            Some(e) if !e.is_empty() => dir.join(format!("{stem} ({i}).{e}")),
+            _ => dir.join(format!("{stem} ({i})")),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}_{}", std::process::id()))
+}
+
+async fn download_and_open_parallel_file(
+    s: &AppState,
+    thread: &str,
+    msg_id: &str,
+    open: bool,
+) -> Result<Value, String> {
+    let (msg, saved_existing) = {
+        let store = s.store.lock().await;
+        let msg = store
+            .get_message_by_ids(thread, msg_id, None)
+            .map_err(|_| "MEDIA_UNAVAILABLE")?
+            .ok_or("MEDIA_UNAVAILABLE")?;
+        let saved = store.get_message_saved_path(thread, msg_id).ok().flatten();
+        (msg, saved)
+    };
+    if !retained(&msg) {
+        return Err("MEDIA_UNAVAILABLE".into());
+    }
+
+    let dest: std::path::PathBuf = if let Some(existing) = saved_existing
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        existing
+    } else {
+        let url = msg
+            .attachment_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or("MEDIA_UNAVAILABLE")?;
+        let vault = s.media_vault.read().await.clone();
+        let cfg = vault.config();
+        let dest_dir = media::resolve_auto_download_dir(&cfg, &s.paths);
+        tokio::fs::create_dir_all(&dest_dir)
+            .await
+            .map_err(|_| "DOWNLOAD_FAILED")?;
+        let suggested = msg
+            .attachment_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("teza_attachment");
+        let safe_name =
+            crate::file_dialog::sanitize_suggested_filename_preserving_ext(suggested, None);
+        let final_path = unique_download_path(&dest_dir, &safe_name);
+
+        if let Ok(Some(obj)) = vault.lookup_local_by_url(&s.store, url).await {
+            if obj.size_bytes > 0 {
+                let end = obj.size_bytes.saturating_sub(1);
+                let bytes = vault
+                    .read_range(&obj, 0, end)
+                    .await
+                    .map_err(|_| "DOWNLOAD_FAILED")?;
+                tokio::fs::write(&final_path, &bytes)
+                    .await
+                    .map_err(|_| "DOWNLOAD_FAILED")?;
+            } else {
+                return Err("MEDIA_UNAVAILABLE".into());
+            }
+        } else {
+            if msg.is_recalled {
+                return Err("MEDIA_UNAVAILABLE".into());
+            }
+            let sess_snapshot = {
+                let sess = s.session.lock().await;
+                sess.clone_shallow()
+            };
+            let tmp_path = dest_dir.join(format!(
+                ".teza-dl-{}-{}.part",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            let res = sess_snapshot
+                .download_media_to_temp_file(url, &tmp_path, |_, _| {})
+                .await;
+            if res.is_err() {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err("DOWNLOAD_FAILED".into());
+            }
+            if tokio::fs::rename(&tmp_path, &final_path).await.is_err() {
+                let _ = tokio::fs::copy(&tmp_path, &final_path).await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+        }
+
+        let display_path = crate::file_dialog::normalize_os_display_path(&final_path)
+            .to_string_lossy()
+            .into_owned();
+        {
+            let store = s.store.lock().await;
+            let _ = store.set_message_saved_path(thread, msg_id, &display_path);
+        }
+        final_path
+    };
+
+    let dangerous = crate::file_dialog::is_dangerous_executable_ext(&dest);
+    let display = crate::file_dialog::normalize_os_display_path(&dest)
+        .to_string_lossy()
+        .into_owned();
+    let target = dest.clone();
+    let should_open = open && !dangerous;
+    tokio::task::spawn_blocking(move || {
+        if should_open {
+            crate::file_dialog::open_local_file(&target)
+        } else {
+            crate::file_dialog::reveal_local_file(&target)
+        }
+    })
+    .await
+    .map_err(|_| "OPEN_FAILED")??;
+    let status = if should_open {
+        "opened"
+    } else if dangerous && open {
+        "revealed_unsafe"
+    } else {
+        "revealed"
+    };
+    Ok(json!({"status": status, "path": display}))
+}
+
+#[tauri::command]
+pub(crate) async fn parallel_stage_pasted_image(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    data_base64: String,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err(LOCKED.into());
+    }
+    chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+    let raw = data_base64
+        .trim()
+        .split_once(',')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(data_base64.trim());
+    if raw.is_empty() || raw.len() > 14 * 1024 * 1024 {
+        return Err("INVALID_IMAGE".into());
+    }
+    let bytes = B64_STANDARD.decode(raw).map_err(|_| "INVALID_IMAGE")?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err("INVALID_IMAGE".into());
+    }
+    let ext = match sniff_mime_from_bytes(&bytes) {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => return Err("UNSUPPORTED_IMAGE".into()),
+    };
+    let dir = state.shared_root.join("tmp_paste");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| "STAGE_FAILED")?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // Prune stale pasted images older than 15 minutes.
+    if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(900));
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let (Some(cut), Ok(meta)) = (cutoff, entry.metadata().await) {
+                if meta.modified().is_ok_and(|m| m < cut) {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+            }
+        }
+    }
+    let path = dir.join(format!("paste-{now_ms}.{ext}"));
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|_| "STAGE_FAILED")?;
+    let canonical = {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        media::record_approved_attachment_path(&mut approved, &path)
+    };
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 async fn check_thread(s: &AppState, id: &str) -> Result<(), String> {

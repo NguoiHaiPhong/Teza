@@ -227,6 +227,15 @@ export function followInboxEnd(atEnd: boolean, paging: boolean, restoring: boole
   return atEnd && !paging && !restoring;
 }
 
+export function resolveUnifiedThreadAction(
+  route: Route,
+  activeKey: string,
+  hasNativeWorkspaces: boolean,
+): "main" | "workspace" | "quick" {
+  if (route.key === activeKey) return "main";
+  return hasNativeWorkspaces ? "workspace" : "quick";
+}
+
 export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }

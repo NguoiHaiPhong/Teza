@@ -191,7 +191,12 @@ test("a cleared history and a deleted first row do not reappear after refresh", 
   }
 });
 
-import { accountStep, followInboxEnd, workspaceRoute } from "../src/domain/parallel.ts";
+import {
+  accountStep,
+  followInboxEnd,
+  resolveUnifiedThreadAction,
+  workspaceRoute,
+} from "../src/domain/parallel.ts";
 
 test("keyboard tabs start from the visible account and return to the full primary chat", () => {
   const profiles = [{ key: "A", active: false }, { key: "B", active: true }];
@@ -228,4 +233,19 @@ test("live accounts use their own main window and global actions return to the c
     assert.equal(route({ key: peer, thread: "dm", epoch: -1 }), undefined);
     assert.equal(route({ key: peer, thread: "dm", epoch: 1 }, true), undefined);
   }
+});
+
+test("unified inbox Option B routes every thread directly to its account full chat window", () => {
+  assert.equal(
+    resolveUnifiedThreadAction({ key: "home", epoch: 1, thread: "t1" }, "home", true),
+    "main",
+  );
+  assert.equal(
+    resolveUnifiedThreadAction({ key: "acc2", epoch: 3, thread: "t2" }, "home", true),
+    "workspace",
+  );
+  assert.equal(
+    resolveUnifiedThreadAction({ key: "acc2", epoch: 3, thread: "t2" }, "home", false),
+    "quick",
+  );
 });
