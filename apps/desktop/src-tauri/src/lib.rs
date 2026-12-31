@@ -1,5 +1,6 @@
 mod adb_sync;
 mod autostart;
+mod account_window;
 mod background;
 mod bot;
 mod call;
@@ -131,7 +132,9 @@ pub fn run() {
     let mut context = tauri::generate_context!();
     profiles.configure(context.config_mut());
     if headless {
-        context.config_mut().app.windows.clear();
+        for window in &mut context.config_mut().app.windows {
+            window.create = false;
+        }
     }
     error_log::install_panic_hook(&paths);
     let autostart_cfg = if headless {
@@ -320,12 +323,14 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
+        .manage(account_window::Workspaces::default())
         .manage(background::Workers::default())
         .manage(bot::BotManager::new(&base.root))
         .manage(profiles)
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
+            account_window::profile_workspace_open,
             parallel::parallel_query,
             parallel::parallel_notice,
             profiles::profiles_list,
@@ -1082,6 +1087,11 @@ pub fn run() {
             if is_main {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
+                        if window.try_state::<background::Headless>().is_some() {
+                            api.prevent_close();
+                            let _ = account_window::conceal(window.app_handle());
+                            return;
+                        }
                         let st = window.state::<AppState>();
                         if st.close_to_tray.load(Ordering::SeqCst)
                             && !st.allow_exit.load(Ordering::SeqCst)
@@ -1097,6 +1107,7 @@ pub fn run() {
                         }
                     }
                     WindowEvent::Focused(true) => {
+                        account_window::restore(window.app_handle(), None);
                         webview_memory::apply_main_window_active_memory_profile(window.app_handle());
                     }
                     WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {

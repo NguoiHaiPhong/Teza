@@ -41,6 +41,8 @@ type Reply = Result<Value, String>;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Query {
+    Present { bounds: Option<crate::account_window::Frame> },
+    Conceal,
     List,
     Resolve {
         thread: String,
@@ -216,7 +218,8 @@ pub fn serve(app: AppHandle) {
             let sem = permits.clone();
             tauri::async_runtime::spawn(async move {
                 let permit = sem.try_acquire_owned();
-                let reply = if permit.is_ok() {
+                // A busy profile must still be able to hide on a tab switch.
+                let reply = if permit.is_ok() || matches!(query, Query::Conceal) {
                     execute(&handle, query).await
                 } else {
                     Err("PROFILE_BUSY".into())
@@ -283,7 +286,7 @@ pub(crate) fn check_headless_unlocked(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
+pub(crate) async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
     let s = app.state::<AppState>();
     chat::ensure_not_passcode_locked(&s.passcode_locked).map_err(|_| LOCKED)?;
     // An inactive passcode-protected profile needs its own unlock screen.
@@ -296,9 +299,19 @@ async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
 }
 
 async fn execute(app: &AppHandle, query: Query) -> Reply {
+    // Hiding must work even if the worker was locked while visible.
+    if matches!(query, Query::Conceal) {
+        crate::account_window::conceal(app)?;
+        return Ok(Value::Null);
+    }
     let current = session_epoch(app).await?;
     let s = app.state::<AppState>();
     let result = match query {
+        Query::Conceal => unreachable!(),
+        Query::Present { bounds } => {
+            crate::account_window::present(app, bounds)?;
+            Value::Null
+        }
         Query::Resolve { thread } => {
             check_thread(&s, &thread).await?;
             json!({"thread":thread,"epoch":current})
@@ -652,7 +665,7 @@ pub(crate) async fn query_profile_internal(app: &AppHandle, key: &str, query: Qu
 
 #[tauri::command]
 pub(crate) async fn parallel_query(window: WebviewWindow, key: String, mut query: Query) -> Reply {
-    if window.label() != "main" {
+    if window.label() != "main" || matches!(query, Query::Present { .. } | Query::Conceal) {
         return Err(LOCKED.into());
     }
     let app = window.app_handle();

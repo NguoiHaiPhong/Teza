@@ -455,8 +455,9 @@ impl Profiles {
                     active,
                     signed_in,
                     home: s.key == HOME,
-                    background: s.background,
-                    connected: !active && workers.connected(&s.key),
+                    coordinator: s.key == idx.active,
+                    background: s.background || (!active && s.key == idx.active),
+                    connected: !active && (s.key == idx.active || workers.connected(&s.key)),
                     notice: workers.latest(&s.key),
                 }
             })
@@ -492,6 +493,7 @@ pub(crate) struct ProfileRow {
     active: bool,
     signed_in: bool,
     home: bool,
+    coordinator: bool,
     background: bool,
     connected: bool,
     notice: u64,

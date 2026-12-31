@@ -410,6 +410,9 @@ impl Worker {
                     if reader.upgrade().is_some_and(|rpc| rpc.accept(&line)) {
                         continue;
                     }
+                    if crate::account_window::accept(&app, &slot, &line) {
+                        continue;
+                    }
                     match line.as_str() {
                         DIRTY => {
                             let _ = app.emit_to("main", REFRESH, &slot);
@@ -443,6 +446,7 @@ impl Worker {
                         .map(|pos| guard.remove(pos))
                 };
                 drop(removed);
+                crate::account_window::restore(&app, Some(slot.clone()));
                 let _ = app.emit_to("main", STATUS, &slot);
             })?;
         Ok(worker)
