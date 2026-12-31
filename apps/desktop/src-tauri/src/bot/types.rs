@@ -363,6 +363,7 @@ pub(crate) struct BotMemoryStats {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BotStatusSnapshot {
+    pub restore_error: Option<String>,
     pub config: BotConfig,
     pub active_debounce_count: usize,
     pub in_flight_count: usize,

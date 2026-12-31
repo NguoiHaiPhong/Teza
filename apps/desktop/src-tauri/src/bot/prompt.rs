@@ -129,8 +129,7 @@ pub(crate) async fn invoke_sandboxed_ai(
     base_cfg: AiConfig,
     system_prompt: String,
     user_prompt: &str,
-    preferred_model: &str,
-    fallback_model: &str,
+    (preferred_model, fallback_model): (&str, &str),
     session_slug: &str,
     cancel: &AiCancelToken,
 ) -> Result<(String, String), String> {
@@ -289,8 +288,7 @@ pub(crate) async fn run_simulation(
         service,
         system_prompt,
         &user_prompt,
-        preferred,
-        fallback,
+        (preferred, fallback),
         &format!("bot-sim-{}", now_ms()),
         &cancel,
     )

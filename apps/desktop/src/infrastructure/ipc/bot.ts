@@ -154,6 +154,7 @@ export interface BotPausedThread {
 }
 
 export interface BotStatusSnapshot {
+  restoreError: string | null;
   config: BotConfig;
   activeDebounceCount: number;
   inFlightCount: number;

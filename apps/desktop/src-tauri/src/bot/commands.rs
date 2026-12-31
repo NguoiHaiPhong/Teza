@@ -54,7 +54,9 @@ pub(crate) async fn bot_get_status(
     };
     drop(mem);
     let paused_threads = mgr.guard.lock().await.paused_threads(now_ms());
+    let restore_error = mgr.restore_error.lock().await.clone();
     Ok(BotStatusSnapshot {
+        restore_error,
         config: cfg,
         active_debounce_count: mgr.debounce_seq.lock().await.len(),
         in_flight_count: mgr.active_cancels.lock().await.len(),
@@ -74,7 +76,8 @@ pub(crate) async fn bot_save_config(
     config: BotConfig,
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
-    let saved = mgr.replace_config(&state.shared_root, config, false).await?;
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let saved = mgr.apply_config(&state, &profiles, config, false, false).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }
@@ -88,7 +91,8 @@ pub(crate) async fn bot_emergency_stop(
 ) -> Result<BotConfig, String> {
     require_main_unlocked(&window, &state)?;
     let next = BotConfig { emergency_stopped: stopped, ..Default::default() };
-    let saved = mgr.replace_config(&state.shared_root, next, true).await?;
+    let profiles = window.state::<crate::profiles::Profiles>();
+    let saved = mgr.apply_config(&state, &profiles, next, true, false).await?;
     let _ = window.app_handle().emit_to("main", "teza://bot-status", &saved.profile_key);
     Ok(saved)
 }

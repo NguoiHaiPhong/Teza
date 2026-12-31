@@ -421,8 +421,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
                 service,
                 system_prompt,
                 &prompt,
-                preferred,
-                fallback,
+                (preferred, fallback),
                 &format!("bot-turn-{}-{slot}-{thread_id}", cfg.ai_owner()),
                 &cancel,
             ).await

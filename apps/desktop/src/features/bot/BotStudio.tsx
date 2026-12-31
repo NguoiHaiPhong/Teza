@@ -39,6 +39,8 @@ export function BotStudio({
   const [status, setStatus] = useState<BotStatusSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<BotTabId>("overview");
   const [saving, setSaving] = useState(false);
+  const [checkingAi, setCheckingAi] = useState(false);
+  const saveAttempt = useRef(0);
   const [error, setError] = useState("");
 
   const latest = useRef(0);
@@ -79,36 +81,38 @@ export function BotStudio({
     };
   }, [reload]);
 
-  async function handleSaveConfig(next: BotConfig) {
+  async function updateConfig(commit: () => Promise<BotConfig>, checking: boolean) {
+    const attempt = ++saveAttempt.current;
+    setCheckingAi(checking);
     setSaving(true);
     setError("");
     try {
-      const saved = await botIpc.saveConfig(next);
+      const saved = await commit();
+      if (saveAttempt.current !== attempt) return;
       ++latest.current;
       if (status?.config.profileKey !== saved.profileKey) {
         setStatus(null);
         await reload();
         return;
       }
-      setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+      setStatus(prev => prev ? { ...prev, restoreError: null, config: saved } : prev);
     } catch (e) {
-      setError(String(e));
+      if (saveAttempt.current === attempt) setError(String(e));
     } finally {
-      setSaving(false);
+      if (saveAttempt.current === attempt) {
+        setCheckingAi(false);
+        setSaving(false);
+      }
     }
   }
 
+  async function handleSaveConfig(next: BotConfig) {
+    if (checkingAi) return;
+    await updateConfig(() => botIpc.saveConfig(next), next.enabled && !status?.config.enabled);
+  }
+
   async function handleEmergency(stopped: boolean) {
-    setSaving(true);
-    try {
-      const saved = await botIpc.emergencyStop(stopped);
-      ++latest.current;
-      setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setSaving(false);
-    }
+    await updateConfig(() => botIpc.emergencyStop(stopped), !stopped && !!status?.config.enabled);
   }
 
   const border = "1px solid var(--border-subtle)";
@@ -166,7 +170,7 @@ export function BotStudio({
               )}
             </div>
           )}
-          {error && (
+          {(error || status?.restoreError) && (
             <div
               role="alert"
               className="rounded-xl px-4 py-2.5 text-xs"
@@ -176,7 +180,7 @@ export function BotStudio({
                 border: "1px solid rgba(239,68,68,0.3)",
               }}
             >
-              {error}
+              {error || status?.restoreError}
             </div>
           )}
 
@@ -241,6 +245,7 @@ export function BotStudio({
               profiles={profiles}
               saving={saving}
               onSaveConfig={handleSaveConfig}
+              checkingAi={checkingAi}
               onToggleEmergency={handleEmergency}
               onClearTakeover={async (tid) => {
                 await botIpc.clearHumanTakeover(tid);

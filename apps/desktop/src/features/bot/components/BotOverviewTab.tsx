@@ -24,6 +24,7 @@ export function BotOverviewTab({
   saving,
   onSaveConfig,
   onToggleEmergency,
+  checkingAi,
   onClearTakeover,
   aiSettingsOpen,
   onOpenAiSettings,
@@ -34,6 +35,7 @@ export function BotOverviewTab({
   status: BotStatusSnapshot;
   profiles: ProfileRow[];
   saving: boolean;
+  checkingAi: boolean;
   onSaveConfig: (next: BotConfig) => Promise<void>;
   onToggleEmergency: (stopped: boolean) => Promise<void>;
   onClearTakeover: (threadId: string) => Promise<void>;
@@ -106,7 +108,7 @@ export function BotOverviewTab({
             <button
               type="button"
               data-testid="bot-master-toggle"
-              disabled={saving || !config.profileKey || (!config.enabled && (!aiService || !!aiService.error))}
+              disabled={saving || !config.profileKey || (!config.enabled && (config.emergencyStopped || !aiService || !!aiService.error))}
               onClick={() => void onSaveConfig({ ...config, enabled: !config.enabled })}
               className="rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-45"
               style={{
@@ -114,14 +116,14 @@ export function BotOverviewTab({
                 color: config.enabled ? "#ffffff" : "var(--text-on-accent)",
               }}
             >
-              {config.enabled ? "Đang bật Bot · Tắt" : "Bật Bot"}
+              {checkingAi ? "Đang kiểm tra AI…" : config.enabled ? "Đang bật Bot · Tắt" : "Kiểm tra AI và bật Bot"}
             </button>
 
             <button
               type="button"
               data-testid="bot-emergency-stop"
-              disabled={saving}
-              onClick={() => void onToggleEmergency(!config.emergencyStopped)}
+              disabled={saving && !checkingAi}
+              onClick={() => void onToggleEmergency(checkingAi || !config.emergencyStopped)}
               className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition"
               style={
                 config.emergencyStopped
@@ -130,7 +132,7 @@ export function BotOverviewTab({
               }
             >
               <ShieldAlert size={14} />
-              <span>{config.emergencyStopped ? "Đang dừng khẩn · Tiếp tục" : "Dừng khẩn cấp"}</span>
+              <span>{checkingAi ? "Hủy kiểm tra và dừng" : config.emergencyStopped ? "Đang dừng khẩn · Tiếp tục" : "Dừng khẩn cấp"}</span>
             </button>
           </div>
         </div>
@@ -191,6 +193,12 @@ export function BotOverviewTab({
         </div>
         <BotAiSource config={config} service={aiService} profiles={profiles} saving={saving}
           onSaveConfig={onSaveConfig} onOpenAiSettings={onOpenAiSettings} />
+        {config.profileKey && (
+          <p role="status" className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            {checkingAi ? "Đang chờ phản hồi từ AI. Bot chưa gửi tin nhắn." :
+              "Khi bật hoặc tiếp tục, Teza gửi một yêu cầu thử cho mỗi mô hình được chọn. Kiểm tra dùng hạn mức AI và không gửi nội dung hội thoại."}
+          </p>
+        )}
       </div>
 
       {/* Default routing & Safety Guardrails */}
@@ -273,6 +281,7 @@ export function BotOverviewTab({
               <span style={{ color: "var(--text-secondary)" }}>Model nhanh (tán gẫu/nhẹ)</span>
               <input
                 type="text"
+                disabled={config.enabled || checkingAi}
                 value={config.fastModel}
                 onChange={(e) => void onSaveConfig({ ...config, fastModel: e.currentTarget.value })}
                 placeholder="Dùng mô hình mặc định"
@@ -285,6 +294,7 @@ export function BotOverviewTab({
               <span style={{ color: "var(--text-secondary)" }}>Model sâu (CSKH/Kỹ thuật/Web)</span>
               <input
                 type="text"
+                disabled={config.enabled || checkingAi}
                 value={config.smartModel}
                 onChange={(e) => void onSaveConfig({ ...config, smartModel: e.currentTarget.value })}
                 placeholder="Dùng mô hình mặc định"
