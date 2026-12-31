@@ -62,6 +62,7 @@ pub(crate) fn sanitize_role(mut role: BotRolePreset) -> BotRolePreset {
 
 pub(crate) fn sanitize_config(mut cfg: BotConfig) -> BotConfig {
     cfg.profile_key = sanitize_short(&cfg.profile_key, 80);
+    cfg.ai_source_key = sanitize_short(&cfg.ai_source_key, 80);
     cfg.bot_name = sanitize_short(&cfg.bot_name, 80);
     cfg.debounce_secs = cfg.debounce_secs.clamp(1, 30);
     cfg.min_delay_ms = cfg.min_delay_ms.clamp(300, 15_000);

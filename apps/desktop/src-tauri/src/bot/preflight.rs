@@ -1,7 +1,8 @@
 //! Activation is an asynchronous transaction. Only a check for the current
 //! account, model choices and configuration generation may enable the Bot.
-use super::{ai_source, prompt, storage, types::BotConfig, BotManager};
+use super::{ai_source, ai_source::ResolvedAiService, prompt, storage, types::BotConfig, BotManager};
 use crate::{profiles::Profiles, AppState};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use zalo_core::ai::{AiCancelToken, AiConfig};
@@ -24,16 +25,20 @@ fn models<'a>(bot: &'a BotConfig, service: &'a AiConfig) -> Vec<&'a str> {
 
 fn valid_reply(text: &str) -> bool {
     let decision = prompt::parse_bot_decision(text);
-    decision.action == "reply" && decision.reply_text.trim().eq_ignore_ascii_case("OK")
+    let cleaned = decision
+        .reply_text
+        .trim()
+        .trim_end_matches(['.', '!', ',']);
+    decision.action == "reply" && cleaned.eq_ignore_ascii_case("OK")
 }
 
 async fn probe(
     state: &AppState,
-    service: &AiConfig,
+    service: &ResolvedAiService,
     bot: &BotConfig,
     cancel: &AiCancelToken,
 ) -> Result<(), String> {
-    for (index, model) in models(bot, service).into_iter().enumerate() {
+    for (index, model) in models(bot, &service.config).into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(STALE.into());
         }
@@ -47,7 +52,12 @@ async fn probe(
             &slug,
             cancel,
         );
-        let response = tokio::time::timeout(Duration::from_secs(45), request).await;
+        let response = tokio::time::timeout(Duration::from_secs(75), request).await;
+        if response.is_err() {
+            cancel.cancel();
+        }
+        // Always shut down the ephemeral probe ACP process (on success, error, or timeout).
+        prompt::shutdown_bot_session(state, &slug).await;
         let label = if index == 0 { "nhanh" } else { "chuyên sâu" };
         match response {
             Ok(Ok((text, _))) if valid_reply(&text) => {}
@@ -56,13 +66,14 @@ async fn probe(
                     "Mô hình {label} trả lời sai định dạng Bot. Hãy chọn lại mô hình."
                 ))
             }
-            Ok(Err(_)) => return Err(format!(
-                "Không kết nối được mô hình {label}. Kiểm tra đăng nhập, hạn mức và cài đặt AI."
-            )),
-            Err(_) => {
-                cancel.cancel();
+            Ok(Err(_)) => {
                 return Err(format!(
-                    "Mô hình {label} chưa trả lời sau 45 giây. Vui lòng thử lại."
+                    "Không kết nối được mô hình {label}. Kiểm tra đăng nhập, hạn mức và cài đặt AI."
+                ))
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Mô hình {label} chưa trả lời sau 75 giây. Vui lòng thử lại."
                 ));
             }
         }
@@ -97,9 +108,8 @@ impl BotManager {
         let result = probe(state, &service, bot, &cancel).await;
         self.active_cancels.lock().await.remove(CHECK);
         result?;
-        if *self.generation.read().await != ticket
-            || ai_source::resolve(state, profiles, bot).await? != service
-        {
+        let latest = ai_source::resolve(state, profiles, bot).await?;
+        if *self.generation.read().await != ticket || !latest.same_provider(&service) {
             return Err(STALE.into());
         }
         Ok(())
@@ -148,10 +158,27 @@ impl BotManager {
 }
 
 pub(crate) fn restore(app: &AppHandle) {
-    if !app.state::<BotManager>().restore_on_start {
+    let mgr = app.state::<BotManager>();
+    if !mgr.restore_on_start {
         return;
     }
-    let app = app.clone();
+    let state = app.state::<AppState>();
+    if state.passcode_locked.load(Ordering::Acquire) {
+        mgr.restore_pending_unlock.store(true, Ordering::Release);
+        return;
+    }
+    spawn_restore_task(app.clone());
+}
+
+pub(crate) fn on_passcode_unlocked(app: &AppHandle) {
+    if let Some(mgr) = app.try_state::<BotManager>() {
+        if mgr.restore_pending_unlock.swap(false, Ordering::AcqRel) {
+            spawn_restore_task(app.clone());
+        }
+    }
+}
+
+fn spawn_restore_task(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mgr = app.state::<BotManager>();
         let mut saved = mgr.config.lock().await.clone();
@@ -192,6 +219,7 @@ mod tests {
     #[test]
     fn require_a_valid_bot_response() {
         assert!(valid_reply(r#"{"action":"reply","replyText":"OK"}"#));
+        assert!(valid_reply(r#"{"action":"reply","replyText":"OK."}"#));
         for raw in [
             "OK",
             "{}",

@@ -1,8 +1,24 @@
 //! Select only the AI service. Bot identity, messages and memory remain owned by
 //! the assigned account. The full service configuration never crosses IPC.
+use std::path::PathBuf;
 use super::types::BotConfig;
 use crate::{profiles::Profiles, AppState};
 use zalo_core::ai::{ai_config_file, AiBackend, AiConfig};
+use zalo_core::data_dir::StoragePaths;
+use zalo_core::relay::RelayConfig;
+
+#[derive(Clone)]
+pub(crate) struct ResolvedAiService {
+    pub config: AiConfig,
+    pub root: PathBuf,
+    pub relay: RelayConfig,
+}
+
+impl ResolvedAiService {
+    pub(crate) fn same_provider(&self, other: &Self) -> bool {
+        self.root == other.root && self.config == other.config
+    }
+}
 
 impl BotConfig {
     pub(crate) fn ai_owner(&self) -> &str {
@@ -30,7 +46,7 @@ pub(crate) async fn resolve(
     state: &AppState,
     profiles: &Profiles,
     bot: &BotConfig,
-) -> Result<AiConfig, String> {
+) -> Result<ResolvedAiService, String> {
     crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
     if bot.profile_key.is_empty() {
         return Err("Hãy chọn tài khoản Bot trước.".into());
@@ -40,15 +56,29 @@ pub(crate) async fn resolve(
         profiles.bot_ai_root(&bot.profile_key)?;
     }
     let root = profiles.bot_ai_root(key)?;
-    let cfg = if profiles.is_current(key) {
-        state.ai_config.lock().await.clone()
+    let (config, relay) = if profiles.is_current(key) {
+        (
+            state.ai_config.lock().await.clone(),
+            state.relay_cfg.lock().await.clone(),
+        )
     } else {
-        tokio::task::spawn_blocking(move || AiConfig::load_from_file(&ai_config_file(&root)))
-            .await
-            .map_err(|_| "Không đọc được cấu hình AI của tài khoản đã chọn.".to_string())?
+        let root_read = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let ai_cfg = AiConfig::load_from_file(&ai_config_file(&root_read));
+            let relay_cfg = StoragePaths::from_dir(root_read)
+                .map(|p| RelayConfig::load_from_file(&p.relay_file()))
+                .unwrap_or_default();
+            (ai_cfg, relay_cfg)
+        })
+        .await
+        .map_err(|_| "Không đọc được cấu hình AI của tài khoản đã chọn.".to_string())?
     };
-    configured(&cfg)?;
-    Ok(cfg)
+    configured(&config)?;
+    Ok(ResolvedAiService {
+        config,
+        root,
+        relay,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -62,9 +92,9 @@ pub(crate) struct ServiceStatus {
 }
 
 impl ServiceStatus {
-    pub(crate) fn describe(bot: &BotConfig, resolved: Result<AiConfig, String>) -> Self {
+    pub(crate) fn describe(bot: &BotConfig, resolved: Result<ResolvedAiService, String>) -> Self {
         let (backend, model, error) = match resolved {
-            Ok(cfg) => (Some(cfg.backend.as_str()), Some(cfg.model), None),
+            Ok(svc) => (Some(svc.config.backend.as_str()), Some(svc.config.model), None),
             Err(reason) => (None, None, Some(reason)),
         };
         Self {
@@ -107,12 +137,17 @@ mod tests {
             ai_source_key: "A".into(),
             ..Default::default()
         };
-        let json = serde_json::to_value(ServiceStatus::describe(&bot, Ok(cfg))).unwrap();
+        let svc = ResolvedAiService {
+            config: cfg,
+            root: PathBuf::from("secret-root-path"),
+            relay: RelayConfig::default(),
+        };
+        let json = serde_json::to_value(ServiceStatus::describe(&bot, Ok(svc))).unwrap();
         assert_eq!(json["profileKey"], "B");
         assert_eq!(json["sourceKey"], "A");
         assert_eq!(json["model"], "test-model");
         assert_eq!(json.as_object().unwrap().len(), 5);
-        for private in ["test-key", "local-path", "test-token"] {
+        for private in ["test-key", "local-path", "test-token", "secret-root-path"] {
             assert!(!json.to_string().contains(private));
         }
     }
