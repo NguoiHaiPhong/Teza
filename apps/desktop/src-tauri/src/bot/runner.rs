@@ -152,7 +152,7 @@ fn is_generic_photo_placeholder(text: &str) -> bool {
 
 // Prefer the original in this page, then the same thread's local lookup.
 // A visible snapshot alone never authorizes a media fetch.
-fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
+fn verify_quotes(msgs: &mut [ParallelPageMsg]) {
     for i in 0..msgs.len() {
         let Some(snapshot) = msgs[i].quote.take() else {
             continue;
@@ -164,12 +164,11 @@ fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
             continue;
         }
         let Some(source) = msgs[..i].iter().find(|m| m.id == id) else {
-            msgs[i].quote = off_page_quote(&snapshot, blocked);
+            msgs[i].quote = off_page_quote(&snapshot);
             continue;
         };
         if source.recalled
             || (!source.outgoing && source.sender_id.trim().is_empty())
-            || blocked.contains(&source.sender_id)
         {
             continue;
         }
@@ -188,13 +187,11 @@ fn verify_quotes(msgs: &mut [ParallelPageMsg], blocked: &[String]) {
     }
 }
 
-fn off_page_quote(snapshot: &Value, blocked: &[String]) -> Option<Value> {
+fn off_page_quote(snapshot: &Value) -> Option<Value> {
     let id = snapshot.get("msgId")?.as_str()?;
     if let Some(source) = snapshot.get("source").filter(|s| s.is_object()) {
         let sender = source["senderId"].as_str()?;
-        if blocked.iter().any(|s| s == sender)
-            || (!blocked.is_empty() && sender.trim().is_empty() && source["outgoing"] != true)
-        {
+        if sender.trim().is_empty() && source["outgoing"] != true {
             return None;
         }
         return Some(serde_json::json!({
@@ -205,7 +202,7 @@ fn off_page_quote(snapshot: &Value, blocked: &[String]) -> Option<Value> {
     // Missing originals may have a valid, visible text snippet from Zalo.
     // Do not trust thumbnail URLs or cached OCR to reconstruct missing content.
     let text = snapshot["text"].as_str()?.trim();
-    if !blocked.is_empty() || is_generic_photo_placeholder(text) {
+    if is_generic_photo_placeholder(text) {
         return None;
     }
     Some(serde_json::json!({
@@ -377,6 +374,7 @@ fn incoming_batch<'a>(
     handled: Option<&str>,
     is_group: bool,
     bot_name: &str,
+    ignored: &[String],
 ) -> Vec<&'a ParallelPageMsg> {
     let Some(last) = msgs.last() else { return Vec::new(); };
     if last.ts != latest { return Vec::new(); }
@@ -389,6 +387,7 @@ fn incoming_batch<'a>(
         return default_batch;
     }
     let addresses_bot = |m: &ParallelPageMsg| -> bool {
+        if ignored.contains(&m.sender_id) { return false; }
         message_mentions_bot(&m.text, bot_name)
             || m.quote
                 .as_ref()
@@ -485,7 +484,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         }
     }
 
-    verify_quotes(&mut msgs, &cfg.blacklist_sender_ids);
+    verify_quotes(&mut msgs);
     let bot_name_hint = cfg.bot_name.trim();
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
     let new_incoming = incoming_batch(
@@ -495,6 +494,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         last_handled_id.as_deref(),
         kind == "group",
         bot_name_hint,
+        &cfg.blacklist_sender_ids,
     );
     if new_incoming.is_empty() {
         return;
@@ -576,9 +576,8 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         .map(|r| r.custom_note.clone())
         .unwrap_or_default();
 
-    let msgs: Vec<_> = msgs.iter().filter(|m| {
-        !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
-    }).collect();
+    // Ignoring a sender controls who gets a reply, not whose words are in context.
+    let msgs: Vec<_> = msgs.iter().filter(|m| !m.recalled).collect();
 
     // Immediate keyword handoff check
     if let Some(kw) = detect_handoff_keyword(&combined_text, &role) {
@@ -1422,23 +1421,28 @@ mod tests {
             .unwrap()
         };
         let msgs = vec![mk(4, "a", "hi"), mk(5, "b", "hi"), mk(6, "b", "hi")];
-        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ").len(), 2);
-        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ").len(), 1);
-        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ").is_empty());
-        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ").is_empty());
+        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ", &[]).len(), 2);
+        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ", &[]).len(), 1);
+        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ", &[]).is_empty());
+        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ", &[]).is_empty());
 
         // Group @mention is preserved even when another member says "ok" right after in the same burst.
         let group_msgs = vec![
             mk(10, "user_b", "@Long Vũ báo giá giúp mình"),
             mk(11, "user_c", "ok"),
         ];
-        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
+        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ", &[]);
         assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].sender_id, "user_b");
+        // An ignored mention must not take precedence over an eligible one.
+        let mut burst = group_msgs;
+        burst.push(mk(12, "user_c", "@Long Vũ hello"));
+        let picked = incoming_batch(&burst, 9, 12, None, true, "Long Vũ", &["user_c".into()]);
         assert_eq!(picked[0].sender_id, "user_b");
     }
 
     #[test]
-    fn quote_must_have_a_verified_original_before_ocr_or_prompt() {
+    fn quotes_preserve_context_but_require_a_verified_original_for_ocr() {
         let mut page: Vec<ParallelPageMsg> = serde_json::from_value(serde_json::json!([
             {"ts":1,"id":"p","sender":"X","senderId":"x","type":"photo","text":"[Ảnh]","outgoing":false,"recalled":false},
             {"ts":2,"id":"m","sender":"Y","senderId":"y","type":"text","text":"ok","outgoing":false,"recalled":false}
@@ -1456,10 +1460,12 @@ mod tests {
             page[1].quote = Some(
                 serde_json::json!({"msgId":qid,"thumb":"url","sender":"snapshot","text":"old"}),
             );
-            verify_quotes(&mut page, &["x".into()]);
+            verify_quotes(&mut page);
             let line = format_history_line(&page[1], "Bot", &cache).unwrap();
-            assert!(!line.contains("old"));
-            if sender == "z" && !recalled && qid == "p" {
+            if qid == "missing" {
+                assert!(line.contains("old"));
+                assert!(!line.contains("private"));
+            } else if !sender.is_empty() && !recalled {
                 assert!(line.contains("private"));
             } else {
                 assert!(page[1].quote.is_none());
@@ -1471,16 +1477,14 @@ mod tests {
 
     #[test]
     fn quotes_beyond_page_preserve_text_but_never_trust_unverified_images() {
-        let blocked = ["x".to_string()];
         let mut q = serde_json::json!({"msgId":"old","sender":"A","text":"snippet","thumb":"url"});
-        let fallback = off_page_quote(&q, &[]).unwrap();
+        let fallback = off_page_quote(&q).unwrap();
         assert_eq!(fallback["text"], "snippet");
         assert!(fallback.get("msgId").is_none());
-        assert!(off_page_quote(&q, &blocked).is_none());
-        q["source"] = serde_json::json!({"senderId":"x","sender":"A","outgoing":false,"text":"actual","type":"chat.photo"});
-        assert!(off_page_quote(&q, &blocked).is_none());
-        q["source"]["senderId"] = "ok".into();
-        let verified = off_page_quote(&q, &blocked).unwrap();
+        q["source"] = serde_json::json!({"senderId":"","sender":"A","outgoing":false,"text":"actual","type":"chat.photo"});
+        assert!(off_page_quote(&q).is_none());
+        q["source"]["senderId"] = "x".into();
+        let verified = off_page_quote(&q).unwrap();
         assert_eq!(verified["text"], "actual");
         assert_eq!(verified["photo"], true);
         assert_eq!(verified["msgId"], "old");

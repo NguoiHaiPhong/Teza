@@ -509,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn ignore_only_blocks_the_triggering_sender() {
+        let cfg = BotConfig {
+            enabled: true,
+            blacklist_sender_ids: vec!["x".into()],
+            ..Default::default()
+        };
+        let mut guard = GuardState::default();
+        for id in ["x", "y"] {
+            let decision = evaluate_trigger(&cfg, &mut guard, "group", id, true, false, "@Bot", true, false, 1_700_000_000_000);
+            assert_eq!(matches!(decision, TriggerDecision::Skip("sender_blacklisted")), id == "x");
+        }
+    }
+
+    #[test]
     fn guard_enforces_human_takeover_rate_limits_and_group_triggers() {
         let cfg = BotConfig {
             enabled: true,

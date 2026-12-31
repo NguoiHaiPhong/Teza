@@ -166,6 +166,7 @@ pub(crate) struct BotConfig {
     pub roles: Vec<BotRolePreset>,
     pub thread_rules: HashMap<String, BotThreadRule>,
     pub blacklist_thread_ids: Vec<String>,
+    /// Suppress direct replies and reactions. Group history and quotes remain visible to AI.
     pub blacklist_sender_ids: Vec<String>,
 }
 
