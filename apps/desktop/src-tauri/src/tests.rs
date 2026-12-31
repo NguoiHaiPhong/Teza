@@ -2334,46 +2334,92 @@ fn ws_message_fallback_title_rejects_raw_and_suffixed_uids_while_preserving_real
         }
     };
 
+    use zalo_core::chat::ThreadKind;
+
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001_0", "777001_0", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001_0", "777001_0", false),
+            ThreadKind::Direct,
+        ),
         None
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "999999", "777001_0", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "999999", "777001_0", false),
+            ThreadKind::Direct,
+        ),
         None
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001", "777001", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001", "777001", false),
+            ThreadKind::Direct,
+        ),
         None
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("peer-abc", "peer-abc", "peer-abc", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("peer-abc", "peer-abc", "peer-abc", false),
+            ThreadKind::Direct,
+        ),
         None
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "me", "Alice", true)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "me", "Alice", true),
+            ThreadKind::Direct,
+        ),
         None
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001", "   ", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001", "   ", false),
+            ThreadKind::Direct,
+        ),
         None
     );
 
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001_0", "minh_anh", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001_0", "minh_anh", false),
+            ThreadKind::Direct,
+        ),
         Some("minh_anh")
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001_0", "user_123", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001_0", "user_123", false),
+            ThreadKind::Direct,
+        ),
         Some("user_123")
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001_0", "2025_team", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001_0", "2025_team", false),
+            ThreadKind::Direct,
+        ),
         Some("2025_team")
     );
     assert_eq!(
-        super::ws_message_fallback_title(&mk("777001", "777001_0", "Nguyễn Văn A", false)),
+        super::ws_message_fallback_title_for_kind(
+            &mk("777001", "777001_0", "Nguyễn Văn A", false),
+            ThreadKind::Direct,
+        ),
         Some("Nguyễn Văn A")
+    );
+    assert_eq!(
+        super::ws_message_fallback_title_for_kind(
+            &mk("5395913642515349161", "777001_0", "Nguyễn Văn A", false),
+            ThreadKind::Group,
+        ),
+        None
+    );
+    assert_eq!(
+        super::ws_message_fallback_title_for_kind(
+            &mk("5395913642515349161", "777001_0", "Nguyễn Văn A", false),
+            ThreadKind::Direct,
+        ),
+        None
     );
 }
 

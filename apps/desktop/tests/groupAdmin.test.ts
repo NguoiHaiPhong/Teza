@@ -486,20 +486,24 @@ test("ChatInfoDrawer exposes quick inline group rename and avatar controls gated
 });
 
 test("Main chat header exposes direct group rename button and EditGroupNameModal matching user alias UX", () => {
-  const appSrc = readFileSync(join(__dirname, "../src/App.tsx"), "utf8");
+  const headerSrc = readFileSync(
+    join(__dirname, "../src/app/conversation/ConversationHeader.tsx"),
+    "utf8",
+  );
+  const dialogsSrc = readFileSync(join(__dirname, "../src/app/contacts/ProfileDialogs.tsx"), "utf8");
   const modalSrc = readFileSync(
     join(__dirname, "../src/components/EditGroupNameModal.tsx"),
     "utf8",
   );
 
   for (const snippet of [
-    "canQuickEditActiveGroupInfo",
+    'activeThread.kind === "group" && canQuickEditActiveGroupInfo',
     'data-testid="chat-header-group-rename-btn"',
-    "<EditGroupNameModal",
-    "handleSaveGroupNameModal",
   ]) {
-    assert.ok(appSrc.includes(snippet), `App.tsx must include ${snippet}`);
+    assert.ok(headerSrc.includes(snippet), `Chat header must include ${snippet}`);
   }
+  assert.ok(dialogsSrc.includes("<EditGroupNameModal"));
+  assert.ok(dialogsSrc.includes("onSave={handleSaveGroupNameModal}"));
 
   for (const snippet of [
     'data-testid="edit-group-name-modal"',

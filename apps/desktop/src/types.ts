@@ -370,6 +370,12 @@ export interface MessageDto {
   reaction_actors?: ReactionActorSummary[];
   is_live?: boolean;
   suppress_unread?: boolean;
+  thread_kind?: ThreadKind;
+  thread_title?: string;
+  thread_avatar?: string;
+  thread_is_hidden?: boolean;
+  thread_is_muted?: boolean;
+  thread_muted_until_ts?: number;
   send_status?: "sending" | "failed";
   send_error?: string;
   send_retry_attempt?: number;

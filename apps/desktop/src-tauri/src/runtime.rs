@@ -285,6 +285,7 @@ pub struct AccountRuntime {
     pub recent_local_mark_read: Arc<std::sync::Mutex<HashMap<String, RecentLocalMarkRead>>>,
     pub archived_sync_lock: Arc<Mutex<()>>,
     pub recent_local_archive: Arc<std::sync::Mutex<HashMap<String, RecentLocalArchive>>>,
+    pub group_profiles: Arc<crate::group_profiles::GroupProfiles>,
 }
 
 impl AccountRuntime {
@@ -307,6 +308,8 @@ impl AccountRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         arch_guard.clear();
+        drop(arch_guard);
+        self.group_profiles.reset(next);
         next
     }
 
@@ -508,6 +511,7 @@ pub type PendingOwnReactionEntry = (String, String, String, bool, std::time::Ins
 
 pub struct AppState {
     pub paths: StoragePaths,
+    pub shared_root: PathBuf,
     pub account: AccountRuntime,
     pub media_protocol_token: String,
     pub translate_cfg: Arc<Mutex<TranslateConfig>>,
@@ -1358,8 +1362,16 @@ pub(crate) fn classify_ws_message_is_live(
     }
 }
 
-pub(crate) fn ws_message_fallback_title(msg: &MessageDto) -> Option<&str> {
-    if msg.is_outgoing {
+pub(crate) fn ws_message_fallback_title_for_kind(
+    msg: &MessageDto,
+    kind: ThreadKind,
+) -> Option<&str> {
+    if kind != ThreadKind::Direct || msg.is_outgoing {
+        return None;
+    }
+    let sender_bare = msg.sender_id.trim().split('_').next().unwrap_or("").trim();
+    let thread_bare = msg.thread_id.trim().split('_').next().unwrap_or("").trim();
+    if !sender_bare.is_empty() && !thread_bare.is_empty() && sender_bare != thread_bare {
         return None;
     }
     let trimmed = msg.sender_name.trim();
@@ -1541,6 +1553,7 @@ pub(crate) struct WsThreadSyncOutcome {
     pub social_events: Vec<SocialWsEventDto>,
     pub board_updated_events: Vec<zalo_core::chat::BoardUpdatedDto>,
     pub alias_updates: Vec<(String, String)>,
+    pub group_meta_updates: Vec<(String, String, String)>,
     pub threads_touched: bool,
     pub resync_archived: bool,
     pub resync_labels: bool,
@@ -1709,7 +1722,13 @@ pub(crate) fn apply_ws_thread_sync_action(
                 continue;
             }
             if !group_name.is_empty() || !group_avatar.is_empty() {
-                let _ = store.upsert_thread_profile_meta(&resolved, &group_name, &group_avatar);
+                let _ =
+                    store.upsert_group_thread_profile_meta(&resolved, &group_name, &group_avatar);
+                out.group_meta_updates.push((
+                    resolved.clone(),
+                    group_name.clone(),
+                    group_avatar.clone(),
+                ));
             }
             if is_topic_pin_sync {
                 out.board_updated_events
@@ -1976,6 +1995,51 @@ pub(crate) fn upsert_ws_non_poll_batch_with_fallback(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsExpiredAction {
+    ClearSession,
+    RetryAfter(std::time::Duration),
+}
+
+pub(crate) fn decide_ws_expired_action(
+    http_status: &zalo_core::session::SessionStatus,
+    recent_recoveries: u32,
+) -> WsExpiredAction {
+    match http_status {
+        zalo_core::session::SessionStatus::Expired { .. } => WsExpiredAction::ClearSession,
+        zalo_core::session::SessionStatus::Valid
+        | zalo_core::session::SessionStatus::Unreachable => match recent_recoveries {
+            0 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(4)),
+            1 => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(10)),
+            // A headless profile has no window to restart a stopped receiver.
+            _ => WsExpiredAction::RetryAfter(std::time::Duration::from_secs(60)),
+        },
+    }
+}
+
+fn next_ws_recovery_count(epoch: u64) -> u32 {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<(u64, std::time::Instant, u32)>> =
+        std::sync::OnceLock::new();
+    let lock = TRACKER.get_or_init(|| {
+        std::sync::Mutex::new((
+            0,
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(120))
+                .unwrap_or_else(std::time::Instant::now),
+            0,
+        ))
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if guard.0 != epoch || now.duration_since(guard.1) > std::time::Duration::from_secs(60) {
+        *guard = (epoch, now, 1);
+        return 0;
+    }
+    let prev = guard.2;
+    guard.2 = prev.saturating_add(1);
+    prev
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn restart_ws_worker(
     app: AppHandle,
@@ -2007,41 +2071,64 @@ pub(crate) async fn restart_ws_worker(
         .map(|st| st.account.current_epoch());
 
     let handle = tokio::spawn(async move {
-        let initial_cursors = {
-            let store = store_arc.lock().await;
-            store.load_ws_queue_cursors()
-        };
         let ws_imei = sess_clone.imei.clone();
-        let (mut rx, cmd_tx) =
-            socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
-        if let Some(st) = app.try_state::<AppState>() {
-            if is_matching_account_epoch(&app, ws_epoch) {
-                *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
-            } else {
-                return;
+        let (initial_titles, initial_group_profiles) = if let Some(st) = app.try_state::<AppState>() {
+            let reader = st.store_reader.read().await.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    reader.resolve_known_titles().unwrap_or_default(),
+                    reader.resolve_known_group_profiles().unwrap_or_default(),
+                )
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            let store = store_arc.lock().await;
+            (
+                store.resolve_known_titles().unwrap_or_default(),
+                store.resolve_known_group_profiles().unwrap_or_default(),
+            )
+        };
+        if !initial_group_profiles.is_empty() {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.account.group_profiles.remember(
+                    ws_epoch,
+                    initial_group_profiles
+                        .into_iter()
+                        .map(|(id, (title, avatar))| (id, title, avatar)),
+                );
             }
         }
-        let initial_titles = if let Some(st) = app.try_state::<AppState>() {
-            let reader = st.store_reader.read().await.clone();
-            tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
-                .await
-                .unwrap_or_default()
-        } else {
-            store_arc
-                .lock()
-                .await
-                .resolve_known_titles()
-                .unwrap_or_default()
-        };
         let ws_name_cache = Arc::new(Mutex::new(initial_titles));
         let in_flight_uids = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let in_flight_thread_uids =
+            Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let in_flight_group_ids =
             Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let mut cleared_up_to_msg_id: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         let mut saw_reconnect = false;
 
-        while let Some(sig) = rx.recv().await {
+        loop {
+            if !is_matching_account_epoch(&app, ws_epoch) {
+                break;
+            }
+            let initial_cursors = {
+                let store = store_arc.lock().await;
+                store.load_ws_queue_cursors()
+            };
+            let (mut rx, cmd_tx) =
+                socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
+            if let Some(st) = app.try_state::<AppState>() {
+                if is_matching_account_epoch(&app, ws_epoch) {
+                    *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
+                } else {
+                    break;
+                }
+            }
+            let mut retry_delay: Option<std::time::Duration> = None;
+
+            while let Some(sig) = rx.recv().await {
             if !is_matching_account_epoch(&app, ws_epoch) {
                 break;
             }
@@ -2050,8 +2137,9 @@ pub(crate) async fn restart_ws_worker(
                     let _ = app.emit("core://connection-status", status);
                     if let Some(st) = app.try_state::<AppState>() {
                         let connected = status == socket::WsStatus::Connected;
+                        crate::background::ws_status(&app, connected);
                         st.account.phone_sync.set_ws_connected(connected);
-                        if connected {
+                        if connected && app.try_state::<crate::background::Headless>().is_none() {
                             crate::commands::phone_sync::maybe_schedule_startup_recent_photo_catchup(
                                 app.clone(),
                                 st.account.current_epoch(),
@@ -2119,19 +2207,50 @@ pub(crate) async fn restart_ws_worker(
                     if !is_matching_account_epoch(&app, ws_epoch) {
                         break;
                     }
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}: {message}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        &app,
-                        &sess_arc_for_ws,
-                        None,
-                        &paths,
-                        ws_epoch,
-                        reason,
-                        true,
-                    )
-                    .await;
+                    // Verify via HTTP before ever deleting session.json: transient WS
+                    // duplicate/kick frames (3000/3001/3003) during profile switches or
+                    // quick restarts do not mean the saved Zalo session is revoked.
+                    let http_status = {
+                        let mut snap = sess_arc_for_ws.lock().await.clone_shallow();
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            snap.verify_and_refresh_profile(),
+                        )
+                        .await
+                        .unwrap_or(zalo_core::session::SessionStatus::Unreachable)
+                    };
+                    if !is_matching_account_epoch(&app, ws_epoch) {
+                        break;
+                    }
+                    let recent = next_ws_recovery_count(ws_epoch.unwrap_or(0));
+                    match decide_ws_expired_action(&http_status, recent) {
+                        WsExpiredAction::ClearSession => {
+                            let reason = format!(
+                                "Phiên đăng nhập đã hết hạn (mã {code}: {message}). Vui lòng quét lại mã QR."
+                            );
+                            clear_expired_session(
+                                &app,
+                                &sess_arc_for_ws,
+                                None,
+                                &paths,
+                                ws_epoch,
+                                reason,
+                                true,
+                            )
+                            .await;
+                        }
+                        WsExpiredAction::RetryAfter(delay) => {
+                            eprintln!(
+                                "[teza][ws] WS closed with code={code} ({message}) while HTTP session is {:?}; preserving session.json and retrying in {}s (attempt {})",
+                                http_status,
+                                delay.as_secs(),
+                                recent.saturating_add(1)
+                            );
+                            let _ = app.emit("core://connection-status", socket::WsStatus::Reconnecting);
+                            crate::background::ws_status(&app, false);
+                            retry_delay = Some(delay);
+                        }
+                    }
                     break;
                 }
                 WsSignal::Event(ev) => {
@@ -2263,7 +2382,7 @@ pub(crate) async fn restart_ws_worker(
                         let cache = ws_name_cache.lock().await;
                         let mut inflight = in_flight_uids.lock().await;
                         for act in &mut actions {
-                            if let WsParsedAction::Message(msg) = act {
+                            if let WsParsedAction::Message { msg, .. } = act {
                                 if !msg.is_outgoing
                                     && !msg.sender_id.is_empty()
                                     && (msg.sender_name == msg.sender_id
@@ -2285,6 +2404,7 @@ pub(crate) async fn restart_ws_worker(
                     let main_focused = is_main_window_focused(&app);
                     let mut pending_resolve_msgs: Vec<MessageDto> = Vec::new();
                     let mut missing_direct_thread_uids: Vec<String> = Vec::new();
+                    let mut missing_group_thread_ids: Vec<String> = Vec::new();
                     let mut auto_cache_jobs: Vec<(String, &'static str, String, String)> =
                         Vec::new();
                     let mut auto_download_file_jobs: Vec<AutoDownloadFileJob> = Vec::new();
@@ -2338,6 +2458,7 @@ pub(crate) async fn restart_ws_worker(
                             prev_ts: Option<i64>,
                             transitioned_to_recalled: bool,
                             is_group: bool,
+                            kind_was_mismatched: bool,
                             was_updated_existing_poll: bool,
                             incoming_poll_sparse: bool,
                         }
@@ -2349,7 +2470,10 @@ pub(crate) async fn restart_ws_worker(
 
                         for act in actions {
                             match act {
-                                WsParsedAction::Message(mut msg) => {
+                                WsParsedAction::Message {
+                                    mut msg,
+                                    is_group: ws_is_group,
+                                } => {
                                     let cleared_before = *cleared_ts_cache
                                         .entry(msg.thread_id.clone())
                                         .or_insert_with(|| {
@@ -2380,12 +2504,15 @@ pub(crate) async fn restart_ws_worker(
                                         && existing_msg
                                             .as_ref()
                                             .is_some_and(|prev| !prev.is_recalled);
-                                    let is_group = *thread_kind_cache
+                                    let stored_kind = *thread_kind_cache
                                         .entry(msg.thread_id.clone())
                                         .or_insert_with(|| {
                                             store.get_thread_kind(&msg.thread_id).ok().flatten()
-                                        })
-                                        == Some(ThreadKind::Group);
+                                        });
+                                    let is_group =
+                                        ws_is_group || stored_kind == Some(ThreadKind::Group);
+                                    let kind_was_mismatched = ws_is_group
+                                        && stored_kind.is_some_and(|k| k != ThreadKind::Group);
                                     let incoming_poll_sparse = parse_message_poll_dto(&msg)
                                         .is_some_and(|p| {
                                             p.options.is_empty()
@@ -2421,6 +2548,7 @@ pub(crate) async fn restart_ws_worker(
                                                         prev_ts,
                                                         transitioned_to_recalled,
                                                         is_group,
+                                                        kind_was_mismatched,
                                                         was_updated_existing_poll:
                                                             was_updated_existing_poll
                                                                 && persisted_in_db,
@@ -2469,6 +2597,7 @@ pub(crate) async fn restart_ws_worker(
                                                         prev_ts,
                                                         transitioned_to_recalled,
                                                         is_group,
+                                                        kind_was_mismatched,
                                                         was_updated_existing_poll: false,
                                                         incoming_poll_sparse: false,
                                                     });
@@ -2505,6 +2634,9 @@ pub(crate) async fn restart_ws_worker(
                                                 staged_msgs[staged_idx].msg = *msg;
                                                 staged_msgs[staged_idx].transitioned_to_recalled |=
                                                     now_transitioned;
+                                                staged_msgs[staged_idx].is_group |= is_group;
+                                                staged_msgs[staged_idx].kind_was_mismatched |=
+                                                    kind_was_mismatched;
                                                 staged_msgs[staged_idx].incoming_poll_sparse =
                                                     incoming_poll_sparse;
                                                 continue;
@@ -2525,6 +2657,7 @@ pub(crate) async fn restart_ws_worker(
                                             prev_ts,
                                             transitioned_to_recalled,
                                             is_group,
+                                            kind_was_mismatched,
                                             was_updated_existing_poll: false,
                                             incoming_poll_sparse,
                                         });
@@ -2552,6 +2685,7 @@ pub(crate) async fn restart_ws_worker(
                                 prev_ts,
                                 transitioned_to_recalled,
                                 is_group,
+                                kind_was_mismatched,
                                 was_updated_existing_poll,
                                 incoming_poll_sparse,
                             } = staged;
@@ -2644,25 +2778,83 @@ pub(crate) async fn restart_ws_worker(
                                     st.account.record_local_mark_read(&msg.thread_id, msg_ts_norm);
                                 }
                             }
-                            let fallback_title = ws_message_fallback_title(&msg);
+                            let fallback_kind = if is_group {
+                                ThreadKind::Group
+                            } else if !send2me_id.is_empty() && msg.thread_id == send2me_id {
+                                ThreadKind::Cloud
+                            } else {
+                                ThreadKind::Direct
+                            };
+                            let cached_group_meta = if is_group {
+                                app.try_state::<AppState>()
+                                    .and_then(|st| st.account.group_profiles.get(ws_epoch, &msg.thread_id))
+                            } else {
+                                None
+                            };
+                            let (fallback_title, fallback_avatar): (Option<String>, Option<String>) =
+                                match fallback_kind {
+                                    ThreadKind::Group => match cached_group_meta {
+                                        Some((ref t, ref a)) => (
+                                            (!t.trim().is_empty()).then(|| t.clone()),
+                                            (!a.trim().is_empty()).then(|| a.clone()),
+                                        ),
+                                        None => (None, None),
+                                    },
+                                    ThreadKind::Cloud => {
+                                        (Some("Cloud của tôi".to_string()), None)
+                                    }
+                                    ThreadKind::Direct => (
+                                        ws_message_fallback_title_for_kind(
+                                            &msg,
+                                            ThreadKind::Direct,
+                                        )
+                                        .map(str::to_string),
+                                        None,
+                                    ),
+                                };
                             let created = store
-                                .update_thread_preview_with_fallback_meta(
+                                .update_thread_preview_with_fallback_kind_and_meta(
                                     &msg.thread_id,
                                     &preview,
                                     msg.ts,
                                     inc_unread,
                                     clear_unread,
-                                    fallback_title,
-                                    None,
+                                    Some(fallback_kind),
+                                    fallback_title.as_deref(),
+                                    fallback_avatar.as_deref(),
                                 )
                                 .unwrap_or(false);
-                            if !is_group
-                                && is_direct_peer_thread_id(
-                                    &msg.thread_id,
-                                    &my_uid,
-                                    &send2me_id,
-                                )
-                            {
+                            if kind_was_mismatched {
+                                thread_kind_cache
+                                    .insert(msg.thread_id.clone(), Some(ThreadKind::Group));
+                                threads_touched = true;
+                            } else if created {
+                                thread_kind_cache
+                                    .insert(msg.thread_id.clone(), Some(fallback_kind));
+                            }
+                            let thread_hint = if created || kind_was_mismatched || is_group {
+                                store.get_thread_by_id(&msg.thread_id).ok().flatten()
+                            } else {
+                                None
+                            };
+                            if is_group {
+                                let stored_needs_group_hydrate = thread_hint.as_ref().is_none_or(|t| {
+                                    crate::group_profiles::unresolved_title(&t.title, &t.id)
+                                        || ((created || kind_was_mismatched)
+                                            && t.avatar.trim().is_empty())
+                                });
+                                if stored_needs_group_hydrate
+                                    && !missing_group_thread_ids
+                                        .iter()
+                                        .any(|g| g == &msg.thread_id)
+                                {
+                                    missing_group_thread_ids.push(msg.thread_id.clone());
+                                }
+                            } else if is_direct_peer_thread_id(
+                                &msg.thread_id,
+                                &my_uid,
+                                &send2me_id,
+                            ) {
                                 let needs_profile = created || {
                                     let set = unresolved_direct_cache.get_or_insert_with(|| {
                                         store
@@ -2747,6 +2939,13 @@ pub(crate) async fn restart_ws_worker(
                             }
                             let suppress_unread = !msg.is_outgoing
                                 && (already_in_store || already_cleared || msg_already_read);
+                            if is_live_flag == Some(true) && !suppress_unread
+                                && app.try_state::<crate::background::Headless>().is_some()
+                            {
+                                if let Ok(Some(thread)) = store.get_thread_by_id(&msg.thread_id) {
+                                    crate::background::incoming(&app, &msg, &thread);
+                                }
+                            }
                             if let Ok(mut emitted) = serde_json::to_value(&msg) {
                                 if let Some(obj) = emitted.as_object_mut() {
                                     if let Some(flag) = is_live_flag {
@@ -2758,6 +2957,9 @@ pub(crate) async fn restart_ws_worker(
                                             serde_json::Value::Bool(true),
                                         );
                                     }
+                                    add_notification_thread_hint(
+                                        obj, fallback_kind, thread_hint.as_ref(),
+                                    );
                                 }
                                 let _ = app.emit("core://message-new", emitted);
                             } else {
@@ -2793,7 +2995,7 @@ pub(crate) async fn restart_ws_worker(
 
                         for act in other_actions {
                             match act {
-                                WsParsedAction::Message(_) => {}
+                                WsParsedAction::Message { .. } => {}
                                 WsParsedAction::Read {
                                     thread_id,
                                     is_unread,
@@ -2966,6 +3168,12 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                     if !res.alias_updates.is_empty() {
                                         alias_cache_updates.extend(res.alias_updates);
+                                    }
+                                    if !res.group_meta_updates.is_empty() {
+                                        if let Some(st) = app.try_state::<AppState>() {
+                                            st.account
+                                                .group_profiles.remember(ws_epoch, res.group_meta_updates);
+                                        }
                                     }
                                 }
                                 WsParsedAction::Reaction {
@@ -3773,8 +3981,118 @@ pub(crate) async fn restart_ws_worker(
                             }
                         });
                     }
+                    let mut group_ids_to_fetch: Vec<String> = Vec::new();
+                    if !missing_group_thread_ids.is_empty() {
+                        let mut inflight_g = in_flight_group_ids.lock().await;
+                        for gid in missing_group_thread_ids {
+                            if inflight_g.insert(gid.clone()) {
+                                group_ids_to_fetch.push(gid);
+                            }
+                        }
+                    }
+                    if !group_ids_to_fetch.is_empty() {
+                        let expected_epoch = ws_epoch.or_else(|| {
+                            app.try_state::<AppState>()
+                                .map(|st| st.account.current_epoch())
+                        });
+                        let app_bg = app.clone();
+                        let sess_bg = sess_clone.clone_shallow();
+                        let store_bg = store_arc.clone();
+                        let inflight_group_bg = in_flight_group_ids.clone();
+                        tokio::spawn(async move {
+                            if is_matching_account_epoch(&app_bg, expected_epoch) {
+                                let resolved = threads::hydrate_unresolved_group_threads(
+                                    &sess_bg,
+                                    &group_ids_to_fetch,
+                                )
+                                .await;
+                                if !resolved.is_empty()
+                                    && is_matching_account_epoch(&app_bg, expected_epoch)
+                                {
+                                    if let Some(st) = app_bg.try_state::<AppState>() {
+                                        st.account.group_profiles.remember(
+                                            expected_epoch,
+                                            resolved.iter().map(|(gid, (name, avatar, _))| {
+                                                (gid.clone(), name.clone(), avatar.clone())
+                                            }),
+                                        );
+                                    }
+                                    let group_delta_ops: Vec<CoreDeltaOp> = {
+                                        let mut store = store_bg.lock().await;
+                                        if !is_matching_account_epoch(&app_bg, expected_epoch) {
+                                            Vec::new()
+                                        } else {
+                                            let mut ops = Vec::new();
+                                            let mut member_batch: HashMap<String, Vec<String>> =
+                                                HashMap::new();
+                                            for gid in &group_ids_to_fetch {
+                                                let clean = clean_group_id(gid);
+                                                let bare = clean
+                                                    .split('_')
+                                                    .next()
+                                                    .unwrap_or(clean)
+                                                    .trim();
+                                                let found = resolved
+                                                    .get(gid)
+                                                    .or_else(|| resolved.get(clean))
+                                                    .or_else(|| resolved.get(bare));
+                                                if let Some((name, avatar, member_uids)) = found {
+                                                    if !member_uids.is_empty() {
+                                                        member_batch.insert(
+                                                            gid.clone(),
+                                                            member_uids.clone(),
+                                                        );
+                                                    }
+                                                    if let Some(op) =
+                                                        apply_hydrated_group_thread_profile_upsert(
+                                                            &mut store, gid, name, avatar,
+                                                        )
+                                                    {
+                                                        ops.push(op);
+                                                    }
+                                                }
+                                            }
+                                            if !member_batch.is_empty() {
+                                                let _ = store
+                                                    .replace_group_member_index_batch(&member_batch);
+                                            }
+                                            ops
+                                        }
+                                    };
+                                    if !group_delta_ops.is_empty()
+                                        && is_matching_account_epoch(&app_bg, expected_epoch)
+                                    {
+                                        emit_core_delta_for_app(&app_bg, group_delta_ops);
+                                    }
+                                }
+                            }
+                            let mut inflight_g = inflight_group_bg.lock().await;
+                            for gid in &group_ids_to_fetch {
+                                inflight_g.remove(gid);
+                            }
+                        });
+                    }
                 }
             }
+            }
+            drop(rx);
+            let Some(delay) = retry_delay else {
+                break;
+            };
+            if let Some(st) = app.try_state::<AppState>() {
+                let mut sender = st.account.ws_cmd_tx.lock().await;
+                if is_matching_account_epoch(&app, ws_epoch) {
+                    sender.take();
+                    st.account.phone_sync.set_ws_connected(false);
+                }
+            }
+            tokio::time::sleep(delay).await;
+            if !is_matching_account_epoch(&app, ws_epoch)
+                || !sess_arc_for_ws.lock().await.is_authenticated()
+            {
+                break;
+            }
+            saw_reconnect = true;
         }
     });
 
@@ -3803,6 +4121,61 @@ pub(crate) fn apply_hydrated_direct_thread_profile_patch(
             avatar: Some(updated.avatar),
             ..Default::default()
         },
+    })
+}
+
+fn add_notification_thread_hint(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    fallback: ThreadKind,
+    thread: Option<&ThreadDto>,
+) {
+    let kind = match thread.map(|t| t.kind).unwrap_or(fallback) {
+        ThreadKind::Group => "group",
+        ThreadKind::Cloud => "cloud",
+        ThreadKind::Direct => "direct",
+    };
+    obj.insert("thread_kind".into(), kind.into());
+    let Some(thread) = thread else { return };
+    // A hidden group may not be present in the sidebar yet.
+    if thread.is_hidden {
+        obj.insert("thread_is_hidden".into(), true.into());
+        return;
+    }
+    if thread.is_muted {
+        obj.insert("thread_is_muted".into(), true.into());
+        obj.insert("thread_muted_until_ts".into(), thread.muted_until_ts.into());
+    }
+    let title = thread.title.trim();
+    let placeholder = match thread.kind {
+        ThreadKind::Group => crate::group_profiles::unresolved_title(title, &thread.id),
+        _ => title.is_empty() || title == thread.id || is_raw_numeric_uid_like(title),
+    };
+    if !placeholder {
+        obj.insert("thread_title".into(), title.into());
+    }
+    if !thread.avatar.trim().is_empty() {
+        obj.insert("thread_avatar".into(), thread.avatar.clone().into());
+    }
+}
+
+pub(crate) fn apply_hydrated_group_thread_profile_upsert(
+    store: &mut MessageStore,
+    group_id: &str,
+    name: &str,
+    avatar: &str,
+) -> Option<CoreDeltaOp> {
+    let meta_changed = store
+        .upsert_group_thread_profile_meta(group_id, name, avatar)
+        .unwrap_or(false);
+    let preview_changed = store
+        .refresh_group_preview_without_rewind(group_id)
+        .unwrap_or(false);
+    if !meta_changed && !preview_changed {
+        return None;
+    }
+    let updated = store.get_thread_by_id(group_id).ok().flatten()?;
+    Some(CoreDeltaOp::ThreadUpsert {
+        thread: Box::new(updated),
     })
 }
 
@@ -4984,5 +5357,167 @@ mod tests {
         assert!(!map.contains_key("t-newer"));
         assert_eq!(threads[2].unread_count, 2);
         assert!(!map.contains_key("t-other-epoch"));
+    }
+
+    #[test]
+    fn ws_message_fallback_title_never_uses_sender_for_groups_or_mismatched_sender() {
+        let mut group_msg = make_msg(
+            "5395913642515349161",
+            "gm-1",
+            None,
+            "Chào cả nhóm",
+            1_798_000_010_000,
+        );
+        group_msg.sender_id = "111222333".into();
+        group_msg.sender_name = "Nguyễn Văn A".into();
+        group_msg.is_outgoing = false;
+
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Group),
+            None
+        );
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Cloud),
+            None
+        );
+        // Defense-in-depth: even if kind were misclassified as Direct, sender_id != thread_id
+        // must refuse to stamp sender_name onto the thread title.
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&group_msg, ThreadKind::Direct),
+            None
+        );
+
+        let mut direct_msg = make_msg("111222333", "dm-1", None, "Xin chào", 1_798_000_011_000);
+        direct_msg.sender_id = "111222333_0".into();
+        direct_msg.sender_name = "Nguyễn Văn A".into();
+        direct_msg.is_outgoing = false;
+        assert_eq!(
+            ws_message_fallback_title_for_kind(&direct_msg, ThreadKind::Direct),
+            Some("Nguyễn Văn A")
+        );
+    }
+
+    #[test]
+    fn apply_hydrated_group_thread_profile_upsert_heals_corrupted_direct_row_and_preview() {
+        let (dir, mut store) = make_temp_store("ws_hydrate_group_heal");
+        let gid = "5395913642515349161";
+        store
+            .upsert_thread(&make_thread(gid, "Nguyễn Văn A", ThreadKind::Direct))
+            .unwrap();
+        let mut msg = make_msg(gid, "gm-100", None, "Chào cả nhóm", 1_798_000_020_000);
+        msg.sender_id = "111222333".into();
+        msg.sender_name = "Nguyễn Văn A".into();
+        msg.is_outgoing = false;
+        store.upsert_message(&msg).unwrap();
+
+        let op = apply_hydrated_group_thread_profile_upsert(
+            &mut store,
+            gid,
+            "Nhóm Kỹ Thuật",
+            "https://example.com/tech.jpg",
+        )
+        .expect("should emit ThreadUpsert for healed group");
+        match op {
+            CoreDeltaOp::ThreadUpsert { thread } => {
+                assert_eq!(thread.id, gid);
+                assert_eq!(thread.kind, ThreadKind::Group);
+                assert_eq!(thread.title, "Nhóm Kỹ Thuật");
+                assert_eq!(thread.avatar, "https://example.com/tech.jpg");
+                assert_eq!(thread.last_preview, "Nguyễn Văn A: Chào cả nhóm");
+
+                let mut profile = *thread;
+                let mut hint = serde_json::Map::new();
+                profile.is_muted = true;
+                profile.muted_until_ts = 1_900_000_000_000;
+                add_notification_thread_hint(&mut hint, ThreadKind::Direct, Some(&profile));
+                assert_eq!(hint["thread_kind"], "group");
+                assert_eq!(hint["thread_title"], "Nhóm Kỹ Thuật");
+                assert_eq!(hint["thread_is_muted"], true);
+                assert_eq!(hint["thread_muted_until_ts"], profile.muted_until_ts);
+                hint.clear();
+                profile.is_hidden = true;
+                add_notification_thread_hint(&mut hint, ThreadKind::Direct, Some(&profile));
+                assert_eq!(hint["thread_is_hidden"], true);
+                assert!(!hint.contains_key("thread_title"));
+                assert!(!hint.contains_key("thread_avatar"));
+            }
+            other => panic!("expected ThreadUpsert, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_hydrated_group_thread_profile_upsert_does_not_rewind_newer_preview_or_unread() {
+        let (dir, mut store) = make_temp_store("ws_hydrate_group_no_rewind");
+        let gid = "5395913642515349161";
+        let mut th = make_thread(gid, "Nguyễn Văn A", ThreadKind::Direct);
+        th.last_ts = 1_798_000_200_000;
+        th.last_preview = "Tin mới chưa tải về".into();
+        th.unread_count = 3;
+        store.upsert_thread(&th).unwrap();
+
+        let mut old_msg = make_msg(gid, "gm-old", None, "Tin cũ hơn", 1_798_000_100_000);
+        old_msg.sender_id = "111222333".into();
+        old_msg.sender_name = "Nguyễn Văn A".into();
+        old_msg.is_outgoing = false;
+        store.upsert_message(&old_msg).unwrap();
+
+        let op = apply_hydrated_group_thread_profile_upsert(
+            &mut store,
+            gid,
+            "Nhóm Kỹ Thuật",
+            "https://example.com/tech.jpg",
+        )
+        .expect("should emit ThreadUpsert for healed group");
+        match op {
+            CoreDeltaOp::ThreadUpsert { thread } => {
+                assert_eq!(thread.kind, ThreadKind::Group);
+                assert_eq!(thread.title, "Nhóm Kỹ Thuật");
+                assert_eq!(thread.last_ts, 1_798_000_200_000);
+                assert_eq!(thread.last_preview, "Tin mới chưa tải về");
+                assert_eq!(thread.unread_count, 3);
+            }
+            other => panic!("expected ThreadUpsert, got {other:?}"),
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_expired_guard_preserves_valid_session_and_only_clears_verified_expired() {
+        use std::time::Duration;
+        use zalo_core::session::SessionStatus;
+
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Expired { code: 102 }, 0),
+            WsExpiredAction::ClearSession
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Valid, 0),
+            WsExpiredAction::RetryAfter(Duration::from_secs(4))
+        );
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Valid, 1),
+            WsExpiredAction::RetryAfter(Duration::from_secs(10))
+        );
+        for attempts in [2, 3, u32::MAX] {
+            for status in [SessionStatus::Valid, SessionStatus::Unreachable] {
+                assert_eq!(
+                    decide_ws_expired_action(&status, attempts),
+                    WsExpiredAction::RetryAfter(Duration::from_secs(60))
+                );
+            }
+            assert_eq!(
+                decide_ws_expired_action(&SessionStatus::Expired { code: 102 }, attempts),
+                WsExpiredAction::ClearSession
+            );
+        }
+        assert_eq!(
+            decide_ws_expired_action(&SessionStatus::Unreachable, 0),
+            WsExpiredAction::RetryAfter(Duration::from_secs(4))
+        );
     }
 }

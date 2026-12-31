@@ -2776,11 +2776,16 @@ pub(crate) fn apply_preload_convers_to_store(
             if !should_update {
                 continue;
             }
-            let kind = existing
-                .as_ref()
-                .map(|t| t.kind)
-                .or_else(|| preview_kind_map.get(msg.thread_id.as_str()).copied())
-                .unwrap_or(ThreadKind::Direct);
+            let preview_kind = preview_kind_map.get(msg.thread_id.as_str()).copied();
+            let kind = if preview_kind == Some(ThreadKind::Group) {
+                ThreadKind::Group
+            } else {
+                existing
+                    .as_ref()
+                    .map(|t| t.kind)
+                    .or(preview_kind)
+                    .unwrap_or(ThreadKind::Direct)
+            };
             let preview = format_thread_preview(
                 &msg.text,
                 msg.is_outgoing,
@@ -2790,8 +2795,8 @@ pub(crate) fn apply_preload_convers_to_store(
             if preview.is_empty() {
                 continue;
             }
-            let fallback_title = (!msg.is_outgoing && !msg.sender_name.trim().is_empty())
-                .then_some(msg.sender_name.as_str());
+            let fallback_title =
+                crate::runtime::ws_message_fallback_title_for_kind(msg, kind);
             if store
                 .update_thread_preview_with_fallback_kind_and_meta(
                     &msg.thread_id,

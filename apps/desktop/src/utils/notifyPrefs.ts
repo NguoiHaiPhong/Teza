@@ -258,6 +258,50 @@ export function shouldNotifyMessage(params: {
   return { showPopup, playSound };
 }
 
+// A live group message can arrive before the sidebar has loaded or corrected
+// a stale direct row. Use the event for identity, retaining local privacy rules.
+export function resolveNotificationThread(
+  msg: MessageDto,
+  cached?: ThreadDto,
+): ThreadDto | undefined {
+  const current = cached?.id === msg.thread_id ? cached : undefined;
+  if (current?.kind === "cloud") return current;
+  if (!current && !msg.thread_kind && !msg.thread_title && !msg.thread_avatar &&
+      !msg.thread_is_hidden && !msg.thread_is_muted) return undefined;
+
+  const group = msg.thread_kind === "group" || current?.kind === "group";
+  const wasPerson = group && current?.kind === "direct";
+  const currentTitle = wasPerson ? "" : current?.title.trim() || "";
+  const cleanGroupName = (name?: string) => {
+    const text = name?.trim() || "";
+    return text === msg.thread_id || text === "Nhóm " + msg.thread_id ||
+      /^(Nhóm )?\d{8,}(_\d+)?$/.test(text) ? "" : text;
+  };
+  const name = group
+    ? cleanGroupName(msg.thread_title) || cleanGroupName(currentTitle) || "Nhóm"
+    : currentTitle || msg.thread_title?.trim() || "";
+  const avatar = wasPerson ? "" : current?.avatar || "";
+  const eventMuted = msg.thread_is_muted === true;
+  const localMuted = current?.is_muted === true;
+  const indefinite = (localMuted && !current?.muted_until_ts) ||
+    (eventMuted && !msg.thread_muted_until_ts);
+  return {
+    last_preview: "",
+    last_ts: msg.ts,
+    unread_count: 0,
+    is_pinned: false,
+    ...current,
+    id: msg.thread_id,
+    kind: group ? "group" : current?.kind ?? msg.thread_kind ?? "direct",
+    title: current?.alias?.trim() || name,
+    original_name: wasPerson ? name : current?.original_name || name,
+    avatar: group ? msg.thread_avatar || avatar : avatar || msg.thread_avatar || "",
+    is_hidden: Boolean(current?.is_hidden || msg.thread_is_hidden),
+    is_muted: localMuted || eventMuted,
+    muted_until_ts: indefinite ? 0 : Math.max(current?.muted_until_ts ?? 0, msg.thread_muted_until_ts ?? 0),
+  };
+}
+
 export function formatNotificationContent(params: {
   msg: MessageDto;
   thread?: ThreadDto;
@@ -267,13 +311,17 @@ export function formatNotificationContent(params: {
   if (previewMode === "hidden") {
     return { title: "Teza", body: "Bạn có tin nhắn mới" };
   }
-  const title = thread?.title || msg.sender_name || "Tin nhắn mới";
+  const isGroupThread = thread?.kind === "group";
+  const cleanThreadTitle = thread?.title?.trim() || "";
+  const title = isGroupThread
+    ? cleanThreadTitle || "Nhóm"
+    : cleanThreadTitle || msg.sender_name || "Tin nhắn mới";
   if (previewMode === "sender_only") {
     return { title, body: "Đã gửi một tin nhắn mới" };
   }
   const rawBody = msg.text.trim() || msg.attachment_name || "[Tệp đính kèm]";
   const body =
-    thread?.kind === "group" && msg.sender_name
+    isGroupThread && msg.sender_name
       ? `${msg.sender_name}: ${rawBody}`
       : rawBody;
   return { title, body };

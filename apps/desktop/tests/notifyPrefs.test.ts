@@ -13,6 +13,7 @@ import {
   isMessageRecentForNotification,
   isThreadCurrentlyMuted,
   normalizeNotifyPrefs,
+  resolveNotificationThread,
   shouldNotifyMessage,
 } from "../src/utils/notifyPrefs.ts";
 
@@ -556,4 +557,81 @@ test("hidden conversations suppress notifications, sounds, and unread badge coun
     }),
     1,
   );
+});
+
+test("formatNotificationContent never shows sender name as group title when title is pending", () => {
+  const msg = makeMsg({
+    thread_id: "5395913642515349161",
+    sender_id: "111222333",
+    sender_name: "Nguyễn Văn A",
+    text: "Chào cả nhóm",
+  });
+  const pendingGroupThread = makeThread({
+    id: "5395913642515349161",
+    title: "",
+    kind: "group",
+  });
+  assert.deepEqual(
+    formatNotificationContent({
+      msg,
+      thread: pendingGroupThread,
+      previewMode: "full",
+    }),
+    { title: "Nhóm", body: "Nguyễn Văn A: Chào cả nhóm" },
+  );
+
+  const namedGroupThread = makeThread({
+    id: "5395913642515349161",
+    title: "Nhóm Dự Án",
+    kind: "group",
+  });
+  assert.deepEqual(
+    formatNotificationContent({
+      msg,
+      thread: namedGroupThread,
+      previewMode: "full",
+    }),
+    { title: "Nhóm Dự Án", body: "Nguyễn Văn A: Chào cả nhóm" },
+  );
+});
+
+test("a live group overrides a stale direct row before notifications run", () => {
+  const msg = makeMsg({
+    thread_kind: "group", thread_title: "Team", thread_avatar: "team.png", sender_name: "An",
+  });
+  const stale = makeThread({ title: "An", avatar: "person.png" });
+  for (const cached of [undefined, stale, makeThread({ kind: "group", title: msg.thread_id })]) {
+    const thread = resolveNotificationThread(msg, cached);
+    assert.equal(thread?.kind, "group");
+    assert.equal(thread?.title, "Team");
+    assert.equal(thread?.avatar, "team.png");
+    assert.deepEqual(shouldNotifyMessage({
+      msg, thread, prefs: { ...DEFAULT_NOTIFY_PREFS, notifyDirect: true, notifyGroup: false },
+      isActiveThread: false, windowFocused: false, myUid: "me", myName: "Me",
+    }), { showPopup: false, playSound: false });
+  }
+  const pending = resolveNotificationThread(makeMsg({ thread_kind: "group" }), stale);
+  assert.equal(pending?.title, "Nhóm");
+  assert.equal(pending?.avatar, "");
+  assert.equal(stale.kind, "direct");
+  assert.equal(stale.title, "An");
+});
+
+test("group recovery preserves aliases, privacy, focus and mute expiry", () => {
+  const msg = makeMsg({ thread_kind: "group", thread_title: "Team" });
+  const decide = (thread: ThreadDto | undefined, active = false, nowMs = 10) => shouldNotifyMessage({
+    msg, thread, prefs: { ...DEFAULT_NOTIFY_PREFS, enabled: true, sound: true, notifyGroup: true },
+    isActiveThread: active, windowFocused: active, myUid: "me", myName: "Me", nowMs,
+  });
+  const quiet = { showPopup: false, playSound: false };
+  const alias = resolveNotificationThread(msg, makeThread({ alias: "Work", is_hidden: true }));
+  assert.equal(alias?.title, "Work");
+  assert.deepEqual(decide(alias), quiet);
+  assert.deepEqual(decide(resolveNotificationThread({ ...msg, thread_is_hidden: true })), quiet);
+  assert.deepEqual(decide(resolveNotificationThread(msg, makeThread({ is_muted: true }))), quiet);
+  const muted = resolveNotificationThread({ ...msg, thread_is_muted: true, thread_muted_until_ts: 20 });
+  assert.deepEqual(decide(muted), quiet);
+  assert.deepEqual(decide(muted, false, 21), { showPopup: true, playSound: true });
+  assert.deepEqual(decide(muted, true, 21), quiet);
+  assert.deepEqual(decide(resolveNotificationThread(msg, makeThread({ kind: "cloud" }))), quiet);
 });

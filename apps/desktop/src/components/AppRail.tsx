@@ -26,6 +26,7 @@ export interface AppRailProps {
   layoutMode: LayoutMode;
   mobilePane: "list" | "chat";
   contactsOpen: boolean;
+  parallelOpen?: boolean;
   railDisplayMode: RailDisplayMode;
   attentionScheduleCount: number;
   availableUpdate: boolean;
@@ -68,6 +69,7 @@ export function AppRail({
   layoutMode,
   mobilePane,
   contactsOpen,
+  parallelOpen = false,
   railDisplayMode,
   attentionScheduleCount,
   availableUpdate,
@@ -109,13 +111,13 @@ export function AppRail({
   const isTextOnly = railDisplayMode === "text-only";
   const enabledMiniAppsCount = miniApps.filter((m) => m.enabled).length;
   const totalApps = enabledMiniAppsCount + (webAppsEnabled ? webAppsCount : 0);
-  const contactsActive = contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
+  const contactsActive = !parallelOpen && contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
   const contactsBadge = pendingFriendRequestsCount + pendingGroupInvitesCount;
   const contactsLabel = lang === "en" ? "Contacts" : lang === "ko" ? "연락처" : "Danh bạ";
-  const aiActive = aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
+  const aiActive = !parallelOpen && aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
   const bgStreaming = aiIsStreaming && !aiActive;
   const bgUnread = !aiActive ? aiUnreadCompletedCount : 0;
-  const appsActive = webAppHubOpen || activeWebApp || miniAppFullVisible;
+  const appsActive = !parallelOpen && (webAppHubOpen || activeWebApp || miniAppFullVisible);
 
   return (
     <aside
@@ -170,6 +172,7 @@ export function AppRail({
           const Icon = item.icon;
           const isCloudItem = item.id === "cloud";
           const noOverlayCoveringChat =
+            !parallelOpen &&
             !activeWebApp &&
             !webAppHubVisible &&
             !miniAppFullVisible &&

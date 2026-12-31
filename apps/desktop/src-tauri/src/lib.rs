@@ -1,15 +1,18 @@
 mod adb_sync;
 mod autostart;
+mod background;
 mod call;
 mod call_captions;
 mod call_recordings;
 mod capture_overlay;
 mod clipboard;
 mod commands;
+mod delivery;
 mod delta;
 pub(crate) mod diag;
 pub(crate) mod error_log;
 mod file_dialog;
+mod group_profiles;
 mod internet_p2p;
 mod lan_presence;
 mod lan_share;
@@ -20,6 +23,8 @@ mod media_viewer;
 pub(crate) mod miniapps;
 mod notify_popup;
 mod ocr;
+mod parallel;
+mod profiles;
 mod runtime;
 mod scheduler;
 mod screen_shake;
@@ -27,6 +32,7 @@ mod screenshot;
 mod stt;
 mod taskbar_badge;
 mod tts;
+mod ui_prefs;
 mod webapp_accounts;
 mod webview_memory;
 #[cfg(test)]
@@ -92,14 +98,54 @@ use commands::webapp::*;
 use runtime::*;
 
 pub fn run() {
-    let paths = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    let base = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
+    let mut profiles = profiles::Profiles::open_or_recover(base.root.clone());
+    let expected_uid = match background::requested() {
+        None => None,
+        Some(key) => match profiles.use_background(key) {
+            Some(uid) => Some(uid),
+            None => return,
+        },
+    };
+    let headless = expected_uid.is_some();
+    let paths = profiles.paths().expect("Failed to open profile");
+    // A second launch must never duplicate a background socket or scheduler.
+    let _worker_lock = if headless {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.root.join("profile-worker.lock"))
+        else {
+            return;
+        };
+        if file.try_lock().is_err() {
+            return;
+        }
+        Some(file)
+    } else {
+        None
+    };
+    let mut context = tauri::generate_context!();
+    profiles.configure(context.config_mut());
+    if headless {
+        context.config_mut().app.windows.clear();
+    }
     error_log::install_panic_hook(&paths);
-    let autostart_cfg = autostart::bootstrap_on_launch(&paths);
+    let autostart_cfg = if headless {
+        autostart::AutoStartConfig::default()
+    } else {
+        autostart::bootstrap_on_launch(&base)
+    };
     let launched_via_autostart = autostart::launched_with_autostart_arg(std::env::args());
-    let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized;
+    let start_hidden_in_tray = launched_via_autostart && autostart_cfg.start_minimized && !profiles.reopening();
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
     let session_path = paths.session_file();
     let (session, relay_cfg) = init_session_with_relay_fallback(&session_path, loaded_relay_cfg);
+    if expected_uid.is_some_and(|uid| !session.is_authenticated() || uid != session.profile.uid) {
+        return;
+    }
     let uid = if session.profile.uid.is_empty() {
         None
     } else {
@@ -142,7 +188,8 @@ pub fn run() {
 
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let allow_exit = Arc::new(AtomicBool::new(false));
-    let passcode_locked = Arc::new(AtomicBool::new(false));
+    let initial_passcode_locked = commands::settings::is_passcode_enabled_on_disk(&paths.root);
+    let passcode_locked = Arc::new(AtomicBool::new(initial_passcode_locked));
     let call_mgr = Arc::new(call::CallManager::new_with_passcode_lock(
         paths.clone(),
         passcode_locked.clone(),
@@ -197,13 +244,16 @@ pub fn run() {
         recent_local_mark_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
         archived_sync_lock: Arc::new(Mutex::new(())),
         recent_local_archive: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        group_profiles: Arc::new(group_profiles::GroupProfiles::default()),
     };
     let internet_p2p = Arc::new(internet_p2p::InternetP2pManager::new(&paths.root));
-    let tts_mgr = Arc::new(tts::TtsManager::new(paths.root.clone()));
-    let stt_mgr = Arc::new(stt::SttManager::new(paths.root.clone()));
-    let call_captions_mgr = Arc::new(call_captions::CallCaptionsManager::new(paths.root.clone()));
+    let shared_root = base.root.clone();
+    let tts_mgr = Arc::new(tts::TtsManager::new(shared_root.clone()));
+    let stt_mgr = Arc::new(stt::SttManager::new(shared_root.clone()));
+    let call_captions_mgr = Arc::new(call_captions::CallCaptionsManager::new(shared_root.clone()));
     let state = AppState {
         paths,
+        shared_root,
         account,
         media_protocol_token,
         translate_cfg: Arc::new(Mutex::new(translate_cfg)),
@@ -250,14 +300,18 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(w) = app.get_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
-        webview_memory::apply_main_window_active_memory_profile(app);
-    }));
+    let builder = if headless {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+            webview_memory::apply_main_window_active_memory_profile(app);
+        }))
+    };
 
     builder
         .plugin(tauri_plugin_notification::init())
@@ -265,9 +319,22 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
+        .manage(background::Workers::default())
+        .manage(profiles)
         .manage(state)
         .manage(commands::chat::SearchJobs::default())
         .invoke_handler(tauri::generate_handler![
+            parallel::parallel_query,
+            parallel::parallel_notice,
+            profiles::profiles_list,
+            profiles::profiles_destination,
+            profiles::profiles_background,
+            profiles::profiles_update_meta,
+            profiles::profiles_reorder,
+            ui_prefs::profiles_ui_prefs_get,
+            ui_prefs::profiles_ui_prefs_set,
+            profiles::profiles_activate,
+            profiles::profiles_forget,
             commands::chat::app_bootstrap_snapshot,
             commands::chat::auth_get_status,
             commands::chat::auth_start_qr,
@@ -722,6 +789,11 @@ pub fn run() {
             commands::settings::app_set_autostart_config,
         ])
         .setup(move |app| {
+            if headless {
+                background::setup(app.handle());
+                return Ok(());
+            }
+            app.state::<background::Workers>().start(app.handle(), &app.state::<profiles::Profiles>());
             if let Some(main_win) = app.get_window("main") {
                 if start_hidden_in_tray {
                     let _ = main_win.hide();
@@ -793,14 +865,14 @@ pub fn run() {
                     let Some(st) = app_ocr.try_state::<AppState>() else {
                         return;
                     };
-                    if local_ocr::are_local_ocr_models_installed(&st.paths.root) {
+                    if local_ocr::are_local_ocr_models_installed(&st.shared_root) {
                         return;
                     }
                     let relay_cfg = st.relay_cfg.lock().await.clone();
                     let app_emit = app_ocr.clone();
                     let _ = st
                         .local_ocr
-                        .ensure_downloaded(&st.paths.root, &relay_cfg, move |progress| {
+                        .ensure_downloaded(&st.shared_root, &relay_cfg, move |progress| {
                             let _ = app_emit.emit("teza://local-ocr-progress", &progress);
                         })
                         .await;
@@ -817,7 +889,7 @@ pub fn run() {
                         return;
                     };
                     let cfg = st.tts.get_config().await;
-                    let managed_installed = tts::is_managed_vieneu_installed(&st.paths.root);
+                    let managed_installed = tts::is_managed_vieneu_installed(&st.shared_root);
                     let net = zalo_core::network_health::global_network_health().snapshot();
                     let in_call = st
                         .call_mgr
@@ -825,7 +897,7 @@ pub fn run() {
                         .await
                         .phase
                         != teza_call::CallPhase::Idle;
-                    let managed_dir = tts::managed_vieneu_dir(&st.paths.root);
+                    let managed_dir = tts::managed_vieneu_dir(&st.shared_root);
                     let eligible = tts::evaluate_prefetch_eligibility(
                         &tts::PrefetchEligibilityInput {
                             config: &cfg,
@@ -1055,10 +1127,11 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Teza")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<background::Workers>().stop();
                 cleanup_main_tray(app_handle);
                 commands::popout::close_all_chat_popout_windows(app_handle);
                 if let Some(st) = app_handle.try_state::<AppState>() {

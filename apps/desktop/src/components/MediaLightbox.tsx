@@ -802,7 +802,7 @@ export function MediaLightbox({
       className={
         standaloneWindow
           ? "flex h-screen w-screen flex-col bg-[#0b0e14]"
-          : "fixed inset-0 z-[65] flex flex-col bg-black/90 backdrop-blur-sm"
+          : "fixed inset-x-0 top-9 bottom-0 z-[65] flex flex-col bg-black/90 backdrop-blur-sm"
       }
       onClick={(e) => {
         if (isLocked || translationOpen || document.querySelector("[data-teza-download-dialog]")) return;

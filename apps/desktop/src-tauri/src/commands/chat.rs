@@ -191,6 +191,9 @@ fn spawn_authenticated_background_boot(
                         dto.avatar = effective_profile.avatar.clone();
                         dto.is_self = true;
                         let _ = app_bg.emit("core://profile-updated", &dto);
+                        if let Some(p) = app_bg.try_state::<crate::profiles::Profiles>() {
+                            p.sync_profile_meta(&effective_profile);
+                        }
                     }
                     if should_rebind_uid && !effective_profile.uid.is_empty() && is_same_epoch() {
                         let prev_vault = media_vault_arc.read().await.clone();
@@ -450,9 +453,38 @@ pub(crate) async fn auth_start_qr(
                     "core://auth-stage",
                     "Đã xác nhận! Đang hoàn tất phiên đăng nhập...",
                 );
-                if let Err(e) = sess_snapshot.save_to_file(&paths.session_file()) {
+                if !is_current() {
+                    return;
+                }
+                if let Err(e) = app
+                    .state::<crate::profiles::Profiles>()
+                    .validate_login(&sess_snapshot.profile)
+                {
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", e);
+                    }
+                    return;
+                }
+                if !is_current() {
+                    return;
+                }
+                let session_file = paths.session_file();
+                let had_prior_session = session_file.exists();
+                if let Err(e) = sess_snapshot.save_to_file(&session_file) {
                     if is_current() {
                         let _ = app.emit("core://auth-error", format!("Lỗi lưu phiên: {e}"));
+                    }
+                    return;
+                }
+                if let Err(e) = app
+                    .state::<crate::profiles::Profiles>()
+                    .accept_login(&sess_snapshot.profile)
+                {
+                    if !had_prior_session {
+                        let _ = std::fs::remove_file(&session_file);
+                    }
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", e);
                     }
                     return;
                 }
@@ -689,7 +721,7 @@ pub(crate) async fn threads_sync(
             zalo_core::session::server_clock_offset_ms(),
         );
     }
-    let (unresolved, inserted_last_msgs, hidden_pin_event) = {
+    let (unresolved, unresolved_groups, inserted_last_msgs, hidden_pin_event) = {
         let mut store = state.store.lock().await;
         if state.account.current_epoch() != auth_epoch {
             return Err("Phiên tài khoản đã thay đổi".into());
@@ -704,6 +736,14 @@ pub(crate) async fn threads_sync(
             &mut remote.threads,
             auth_epoch,
             sync_started_at,
+        );
+        state.account.group_profiles.remember(
+            Some(auth_epoch),
+            remote
+                .threads
+                .iter()
+                .filter(|t| t.kind == ThreadKind::Group)
+                .map(|t| (t.id.clone(), t.title.clone(), t.avatar.clone())),
         );
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
@@ -761,7 +801,10 @@ pub(crate) async fn threads_sync(
         let unres = store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default();
-        (unres, inserted, pin_changed)
+        let unres_groups = store
+            .list_unresolved_group_thread_ids(60)
+            .unwrap_or_default();
+        (unres, unres_groups, inserted, pin_changed)
     };
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên tài khoản đã thay đổi".into());
@@ -804,6 +847,49 @@ pub(crate) async fn threads_sync(
                     return Err("Phiên tài khoản đã thay đổi".into());
                 }
                 let _ = store.upsert_thread_profiles_batch(&profile_batch);
+            }
+        }
+    }
+    if !unresolved_groups.is_empty() && sess_snapshot.is_authenticated() {
+        let resolved_groups =
+            threads::hydrate_unresolved_group_threads(&sess_snapshot, &unresolved_groups).await;
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên tài khoản đã thay đổi".into());
+        }
+        if !resolved_groups.is_empty() {
+            state.account.group_profiles.remember(
+                Some(auth_epoch),
+                resolved_groups
+                    .iter()
+                    .map(|(gid, (name, avatar, _))| (gid.clone(), name.clone(), avatar.clone())),
+            );
+            let mut group_profile_batch: Vec<(String, String, String)> = Vec::new();
+            let mut group_member_batch: HashMap<String, Vec<String>> = HashMap::new();
+            for gid in &unresolved_groups {
+                let clean = clean_group_id(gid);
+                let bare = clean.split('_').next().unwrap_or(clean).trim();
+                if let Some((name, avatar, members)) = resolved_groups
+                    .get(gid)
+                    .or_else(|| resolved_groups.get(clean))
+                    .or_else(|| resolved_groups.get(bare))
+                {
+                    group_profile_batch.push((gid.clone(), name.clone(), avatar.clone()));
+                    if !members.is_empty() {
+                        group_member_batch.insert(gid.clone(), members.clone());
+                    }
+                }
+            }
+            if !group_profile_batch.is_empty() || !group_member_batch.is_empty() {
+                let mut store = state.store.lock().await;
+                if state.account.current_epoch() != auth_epoch {
+                    return Err("Phiên tài khoản đã thay đổi".into());
+                }
+                if !group_profile_batch.is_empty() {
+                    let _ = store.upsert_group_thread_profiles_batch(&group_profile_batch);
+                }
+                if !group_member_batch.is_empty() {
+                    let _ = store.replace_group_member_index_batch(&group_member_batch);
+                }
             }
         }
     }
@@ -931,8 +1017,26 @@ pub(crate) async fn thread_mark_read(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
+    mark_read_at_epoch(app, state, thread_id, None).await
+}
+
+pub(crate) async fn mark_read_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    expected_epoch: Option<u64>,
+) -> Result<(), String> {
     let (kind, latest_incoming) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
+            if state.account.current_epoch() != epoch
+                || !store.get_thread_by_id(&thread_id).ok().flatten().as_ref().is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         store.mark_thread_read(&thread_id).map_err(|e| e.to_string())?;
         let read_up_to_ts = store.get_thread_last_read_in_ts(&thread_id).unwrap_or(0);
         state
@@ -1536,12 +1640,21 @@ pub(crate) async fn thread_delete_history(
         return Err("Mã hội thoại không hợp lệ".to_string());
     }
     let cleared_before_ts = zalo_core::session::server_now_ms();
+    let delete_epoch = state.account.current_epoch();
     let (orphaned_paths, kind, last_msg) = {
         let mut store = state.store.lock().await;
-        let kind = store
-            .get_thread_kind(&tid)
-            .ok()
-            .flatten()
+        let existing_thread = store.get_thread_by_id(&tid).ok().flatten();
+        if let Some(ref th) = existing_thread {
+            if th.kind == ThreadKind::Group {
+                state
+                    .account
+                    .group_profiles
+                    .remember(Some(delete_epoch), [(tid.clone(), th.title.clone(), th.avatar.clone())]);
+            }
+        }
+        let kind = existing_thread
+            .as_ref()
+            .map(|t| t.kind)
             .unwrap_or(ThreadKind::Direct);
         let last_msg = store
             .load_messages(&tid, None, 1)
@@ -2733,14 +2846,7 @@ pub(crate) fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
     msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
 }
 
-pub(crate) fn is_reminder_for_dedupe(msg: &MessageDto) -> bool {
-    msg.msg_type.eq_ignore_ascii_case("chat.reminder")
-        || msg
-            .attachment_name
-            .as_deref()
-            .is_some_and(|s| s.starts_with("teza-reminder:"))
-        || zalo_core::store::is_synthetic_reminder_msg_id(&msg.msg_id)
-}
+pub(crate) use crate::delivery::is_reminder_for_dedupe;
 
 pub(crate) fn real_poll_id_for_dedupe(msg: &MessageDto) -> Option<i64> {
     if is_synthetic_poll_msg_id(&msg.msg_id) {
@@ -3398,12 +3504,15 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                     kind == ThreadKind::Group,
                 );
                 created_thread = store
-                    .update_thread_preview_returning_created(
+                    .update_thread_preview_with_fallback_kind_and_meta(
                         thread_id,
                         &preview,
                         newest.ts,
                         false,
                         newest.is_outgoing,
+                        Some(kind),
+                        None,
+                        None,
                     )
                     .unwrap_or(false);
             }
@@ -3632,12 +3741,15 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                                     &newest.sender_name,
                                     ctx.kind == ThreadKind::Group,
                                 );
-                                let _ = store.update_thread_preview_returning_created(
+                                let _ = store.update_thread_preview_with_fallback_kind_and_meta(
                                     &ctx.thread_id,
                                     &preview,
                                     newest.ts,
                                     false,
                                     newest.is_outgoing,
+                                    Some(ctx.kind),
+                                    None,
+                                    None,
                                 );
                             }
                         }
@@ -4230,6 +4342,20 @@ pub(crate) async fn message_send_text(
     urgency: Option<u8>,
     text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    send_text_at_epoch(app, state, thread_id, text, mentions, urgency, text_styles, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_text_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+    urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
     ensure_not_passcode_locked(&state.passcode_locked)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -4240,6 +4366,14 @@ pub(crate) async fn message_send_text(
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            if state.account.current_epoch() != epoch
+                || !store.get_thread_by_id(&thread_id).ok().flatten().as_ref().is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -4253,16 +4387,25 @@ pub(crate) async fn message_send_text(
         (sess.clone_shallow(), state.account.current_epoch())
     };
 
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_styles_and_ttl(
+        match crate::delivery::send_text(
             &sess_snapshot,
             &thread_id,
             kind,
             trimmed,
-            &shifted_mentions,
-            clean_urgency,
-            clean_text_styles.as_deref(),
-            thread_ttl_ms,
+            crate::delivery::TextOptions {
+                mentions: &shifted_mentions,
+                urgency: clean_urgency,
+                styles: clean_text_styles.as_deref(),
+                thread_ttl_ms,
+            },
         )
         .await
         {
@@ -4310,7 +4453,7 @@ pub(crate) async fn message_send_text(
         }
     };
 
-    persist_and_emit_sent_message(&app, &state, msg).await
+    persist_at_epoch(&app, &state, msg, expected_epoch).await
 }
 
 pub(crate) fn resolve_quote_send_meta(
@@ -4351,6 +4494,37 @@ pub(crate) async fn message_send_quote(
     urgency: Option<u8>,
     text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    send_quote_at_epoch(
+        app,
+        state,
+        thread_id,
+        text,
+        quoted_msg_id,
+        mentions,
+        quoted_msg_type,
+        quoted_attach_json,
+        urgency,
+        text_styles,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_quote_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    quoted_msg_id: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+    quoted_msg_type: Option<String>,
+    quoted_attach_json: Option<String>,
+    urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
@@ -4360,6 +4534,20 @@ pub(crate) async fn message_send_quote(
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, thread_ttl_ms, quoted) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
+            if state.account.current_epoch() != epoch
+                || !store
+                    .get_thread_by_id(&thread_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
@@ -4381,6 +4569,13 @@ pub(crate) async fn message_send_quote(
         let sess = state.session.lock().await;
         (sess.clone_shallow(), state.account.current_epoch())
     };
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
 
     let msg = if sess_snapshot.is_authenticated() {
         match messaging::send_quote_with_styles_and_ttl(
@@ -4442,7 +4637,7 @@ pub(crate) async fn message_send_quote(
         }
     };
 
-    persist_and_emit_sent_message(&app, &state, msg).await
+    persist_at_epoch(&app, &state, msg, expected_epoch).await
 }
 
 static FORWARD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -5066,15 +5261,17 @@ pub(crate) async fn message_forward(
     }
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_styles_and_ttl(
+        match crate::delivery::send_text(
             &sess_snapshot,
             &target_tid,
             target_kind,
             forward_text,
-            &[],
-            0,
-            None,
-            target_ttl_ms,
+            crate::delivery::TextOptions {
+                mentions: &[],
+                urgency: 0,
+                styles: None,
+                thread_ttl_ms: target_ttl_ms,
+            },
         )
         .await
         {
@@ -5132,6 +5329,18 @@ pub(crate) async fn message_react(
     msg_id: String,
     emoji: String,
 ) -> Result<MessageDto, String> {
+    react_at_epoch(app, state, thread_id, msg_id, emoji, None).await
+}
+
+pub(crate) async fn react_at_epoch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+    emoji: String,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
+    ensure_not_passcode_locked(&state.passcode_locked)?;
     let canonical_emoji = zalo_core::chat::parser::canonicalize_reaction_emoji(&emoji)
         .unwrap_or_else(|| emoji.trim().to_string());
     if canonical_emoji.is_empty() {
@@ -5139,6 +5348,20 @@ pub(crate) async fn message_react(
     }
     let (kind, msg) = {
         let store = state.store.lock().await;
+        if let Some(epoch) = expected_epoch {
+            ensure_not_passcode_locked(&state.passcode_locked)?;
+            crate::parallel::check_headless_unlocked(&app)?;
+            if state.account.current_epoch() != epoch
+                || !store
+                    .get_thread_by_id(&thread_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(crate::parallel::visible)
+            {
+                return Err("THREAD_UNAVAILABLE".into());
+            }
+        }
         let msg = store
             .get_message_by_ids(&thread_id, &msg_id, None)
             .map_err(|e| e.to_string())?
@@ -5154,6 +5377,13 @@ pub(crate) async fn message_react(
         let sess = state.session.lock().await;
         (sess.clone_shallow(), state.account.current_epoch())
     };
+    if let Some(epoch) = expected_epoch {
+        ensure_not_passcode_locked(&state.passcode_locked)?;
+        crate::parallel::check_headless_unlocked(&app)?;
+        if auth_epoch != epoch || !sess_snapshot.is_authenticated() {
+            return Err("PROFILE_CHANGED".into());
+        }
+    }
     let remove = msg.reactions.iter().any(|r| {
         r.me && (r.emoji == canonical_emoji
             || zalo_core::chat::parser::canonicalize_reaction_emoji(&r.emoji).as_deref()
@@ -5198,6 +5428,9 @@ pub(crate) async fn message_react(
         }
     }
     let mut store = state.store.lock().await;
+    if expected_epoch.is_some_and(|epoch| epoch != state.account.current_epoch()) {
+        return Err("PROFILE_CHANGED".into());
+    }
     let updated = if remove {
         store.remove_own_reactions(&msg.thread_id, &msg.msg_id)
     } else {
@@ -7911,44 +8144,31 @@ pub(crate) async fn persist_and_emit_sent_message(
     state: &State<'_, AppState>,
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
+    persist_at_epoch(app, state, msg, None).await
+}
+
+pub(crate) async fn persist_at_epoch(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    msg: MessageDto,
+    expected_epoch: Option<u64>,
+) -> Result<MessageDto, String> {
     let mut store = state.store.lock().await;
-    let (saved_msg, merged_into_existing) = if is_reminder_for_dedupe(&msg) {
-        let (merged, updated_existing, _deleted) = store
-            .upsert_or_merge_reminder_message(&msg)
-            .map_err(|e| e.to_string())?;
-        (merged, updated_existing)
-    } else {
-        store.upsert_message(&msg).map_err(|e| e.to_string())?;
-        (msg, false)
-    };
-    let preview = format_thread_preview(&saved_msg.text, true, "", false);
-    let created = store
-        .update_thread_preview_returning_created(
-            &saved_msg.thread_id,
-            &preview,
-            saved_msg.ts,
-            false,
-            true,
-        )
-        .unwrap_or(false);
-    let _ = app.emit(
-        if merged_into_existing {
-            "core://message-updated"
-        } else {
-            "core://message-new"
-        },
-        &saved_msg,
-    );
+    if expected_epoch.is_some_and(|epoch| epoch != state.account.current_epoch()) {
+        return Err("PROFILE_CHANGED".into());
+    }
+    let saved = crate::delivery::persist(&mut store, msg)?;
+    let _ = app.emit(saved.event, &saved.message);
     if zalo_core::session::is_server_clock_calibrated() {
         let _ = app.emit(
             "core://server-clock-offset",
             zalo_core::session::server_clock_offset_ms(),
         );
     }
-    if created {
-        let _ = app.emit("core://threads-updated", ());
+    if saved.created_thread {
+        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
     }
-    Ok(saved_msg)
+    Ok(saved.message)
 }
 
 pub(crate) const MAX_SEARCH_GLOBAL_LIMIT: usize = 200;
@@ -8246,14 +8466,12 @@ pub(crate) async fn schedule_update(
             let _ = tokio::fs::remove_file(snap).await;
         }
     } else if let Some(old_snap) = old_snapshot_to_cleanup {
-        let still_referenced = {
-            let store = state.store.lock().await;
-            store.is_scheduled_attachment_path_referenced(&old_snap).unwrap_or(true)
-        };
-        if !still_referenced {
-            crate::scheduler::remove_attachment_snapshot_if_managed(&state.paths.root, &old_snap)
-                .await;
-        }
+        crate::scheduler::remove_attachment_snapshot_if_unreferenced(
+            &state.paths.root,
+            &old_snap,
+            &state.store,
+        )
+        .await;
     }
     if let Some(ref dto) = updated {
         state.scheduler.notify_changed();
@@ -8310,19 +8528,12 @@ pub(crate) async fn schedule_delete(
     if deleted {
         if let Some(ref dto) = existing {
             if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
-                let still_referenced = {
-                    let store = state.store.lock().await;
-                    store
-                        .is_scheduled_attachment_path_referenced(&dto.attachment_path)
-                        .unwrap_or(true)
-                };
-                if !still_referenced {
-                    crate::scheduler::remove_attachment_snapshot_if_managed(
-                        &state.paths.root,
-                        &dto.attachment_path,
-                    )
-                    .await;
-                }
+                crate::scheduler::remove_attachment_snapshot_if_unreferenced(
+                    &state.paths.root,
+                    &dto.attachment_path,
+                    &state.store,
+                )
+                .await;
             }
         }
         state.scheduler.notify_changed();
@@ -8553,23 +8764,18 @@ pub(crate) async fn schedule_delete_batch(
             .delete_scheduled_batch(&batch_id)
             .map_err(|e| e.to_string())?
     };
-    let mut unreferenced_snaps = std::collections::HashSet::new();
-    {
-        let store = state.store.lock().await;
-        for dto in &deleted {
-            let p = dto.attachment_path.trim();
-            if dto.snapshot_attachment
-                && !p.is_empty()
-                && !store.is_scheduled_attachment_path_referenced(p).unwrap_or(true)
-            {
-                unreferenced_snaps.insert(p.to_string());
-            }
+    let mut candidate_snaps = std::collections::HashSet::new();
+    for dto in &deleted {
+        let p = dto.attachment_path.trim();
+        if dto.snapshot_attachment && !p.is_empty() {
+            candidate_snaps.insert(p.to_string());
         }
     }
-    for snap_path in unreferenced_snaps {
-        crate::scheduler::remove_attachment_snapshot_if_managed(
+    for snap_path in candidate_snaps {
+        crate::scheduler::remove_attachment_snapshot_if_unreferenced(
             &state.paths.root,
             &snap_path,
+            &state.store,
         )
         .await;
     }

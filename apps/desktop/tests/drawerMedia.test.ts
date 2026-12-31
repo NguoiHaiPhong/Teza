@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   canFetchDrawerPage,
+  ownsDrawerRequest,
   mergeDrawerMedia,
   receiveDrawerPage,
   requestDrawerPage,
@@ -105,4 +106,13 @@ test("only a preview gets the thumbnail variant, including video posters", () =>
   for (const attachment_url of [null, "", " "]) {
     assert.deepEqual(drawerMediaSource({ ...remote, attachment_url }), { url: remote.thumb_url, previewOnly: true });
   }
+});
+
+test("only the current request can settle a reopened drawer page with the same cursor", () => {
+  const first = requestDrawerPage(undefined, "cursor", 1);
+  const reopened = requestDrawerPage(first, "cursor", 2);
+  assert.equal(ownsDrawerRequest(reopened, 1), false);
+  assert.equal(ownsDrawerRequest(reopened, 2), true);
+  assert.equal(ownsDrawerRequest({ ...reopened, loading: false }, 2), false);
+  assert.equal(ownsDrawerRequest(undefined, 2), false);
 });

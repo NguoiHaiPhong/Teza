@@ -112,7 +112,10 @@ pub struct VoiceUploadDoneEvent {
 
 #[derive(Debug, Clone)]
 pub enum WsParsedAction {
-    Message(Box<MessageDto>),
+    Message {
+        msg: Box<MessageDto>,
+        is_group: bool,
+    },
     Recalled {
         thread_id: String,
         msg_id: String,
@@ -288,7 +291,15 @@ pub fn normalize_avatar_url(raw: &str) -> String {
 
 pub fn is_group_flag(v: &Value) -> bool {
     v.get("isGroup")
-        .map(|g| g.as_bool() == Some(true) || g.as_i64() == Some(1))
+        .or_else(|| v.get("is_group"))
+        .map(|g| {
+            g.as_bool() == Some(true)
+                || g.as_i64() == Some(1)
+                || g.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t == "1" || t.eq_ignore_ascii_case("true")
+                })
+        })
         .unwrap_or(false)
 }
 
@@ -5471,6 +5482,17 @@ pub fn parse_chat_message(
     send2me_id: &str,
     in_group_bucket: bool,
 ) -> Option<MessageDto> {
+    parse_chat_message_with_group(it, thread_id_override, my_uid, send2me_id, in_group_bucket)
+        .map(|(msg, _)| msg)
+}
+
+pub fn parse_chat_message_with_group(
+    it: &Value,
+    thread_id_override: Option<&str>,
+    my_uid: &str,
+    send2me_id: &str,
+    in_group_bucket: bool,
+) -> Option<(MessageDto, bool)> {
     let mut msg_type = normalize_msg_type(it);
     if msg_type.eq_ignore_ascii_case("chat.reaction")
         || msg_type.eq_ignore_ascii_case("chat.delete")
@@ -6036,9 +6058,18 @@ pub fn parse_chat_message(
         return None;
     }
 
-    let thread_id = thread_id_override
-        .map(str::to_string)
-        .or_else(|| extract_thread_id(it, in_group_bucket, my_uid, send2me_id).map(|(t, _)| t))?;
+    let (thread_id, extracted_is_group) = match thread_id_override {
+        Some(tid) => (
+            tid.to_string(),
+            in_group_bucket
+                || is_group_flag(it)
+                || pick_str(it, &["grid", "groupId"]).is_some_and(|s| s != "0"),
+        ),
+        None => extract_thread_id(it, in_group_bucket, my_uid, send2me_id)?,
+    };
+    let is_group_msg = extracted_is_group
+        || msg_type.trim().to_ascii_lowercase().starts_with("group.")
+        || pick_str(it, &["groupName"]).is_some();
 
     let uid_from =
         pick_str(it, &["uidFrom", "fromUid", "fromId", "senderId"]).unwrap_or_default();
@@ -6084,32 +6115,35 @@ pub fn parse_chat_message(
 
     if !is_tombstone && is_e2ee {
         let (reactions, reaction_actors) = extract_reactions_with_actors(it, my_uid);
-        return Some(MessageDto {
-            msg_id,
-            cli_msg_id,
-            thread_id,
-            sender_id: if is_outgoing { my_uid.to_string() } else { uid_from },
-            sender_name,
-            text: E2EE_UNSUPPORTED_PLACEHOLDER.to_string(),
-            msg_type: "chat.e2ee".to_string(),
-            ts,
-            is_outgoing,
-            is_recalled: false,
-            is_pinned: false,
-            quote: None,
-            reactions,
-            attachment_url: None,
-            attachment_name: None,
-            mentions: Vec::new(),
-            group_layout_id: None,
-            urgency: 0,
-            duration_ms: None,
-            thumb_url: None,
-            reaction_actors,
-            text_styles: None,
-            ttl_ms,
-            saved_path: None,
-        });
+        return Some((
+            MessageDto {
+                msg_id,
+                cli_msg_id,
+                thread_id,
+                sender_id: if is_outgoing { my_uid.to_string() } else { uid_from },
+                sender_name,
+                text: E2EE_UNSUPPORTED_PLACEHOLDER.to_string(),
+                msg_type: "chat.e2ee".to_string(),
+                ts,
+                is_outgoing,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions,
+                attachment_url: None,
+                attachment_name: None,
+                mentions: Vec::new(),
+                group_layout_id: None,
+                urgency: 0,
+                duration_ms: None,
+                thumb_url: None,
+                reaction_actors,
+                text_styles: None,
+                ttl_ms,
+                saved_path: None,
+            },
+            is_group_msg,
+        ));
     }
 
     let mentions = if is_tombstone {
@@ -6141,32 +6175,35 @@ pub fn parse_chat_message(
     };
 
     let (reactions, reaction_actors) = extract_reactions_with_actors(it, my_uid);
-    Some(MessageDto {
-        msg_id,
-        cli_msg_id,
-        thread_id,
-        sender_id: if is_outgoing { my_uid.to_string() } else { uid_from },
-        sender_name,
-        text,
-        msg_type,
-        ts,
-        is_outgoing,
-        is_recalled: is_tombstone,
-        is_pinned: false,
-        quote,
-        reactions,
-        attachment_url,
-        attachment_name,
-        mentions,
-        group_layout_id,
-        urgency,
-        duration_ms,
-        thumb_url,
-        reaction_actors,
-        text_styles,
-        ttl_ms,
-        saved_path: None,
-    })
+    Some((
+        MessageDto {
+            msg_id,
+            cli_msg_id,
+            thread_id,
+            sender_id: if is_outgoing { my_uid.to_string() } else { uid_from },
+            sender_name,
+            text,
+            msg_type,
+            ts,
+            is_outgoing,
+            is_recalled: is_tombstone,
+            is_pinned: false,
+            quote,
+            reactions,
+            attachment_url,
+            attachment_name,
+            mentions,
+            group_layout_id,
+            urgency,
+            duration_ms,
+            thumb_url,
+            reaction_actors,
+            text_styles,
+            ttl_ms,
+            saved_path: None,
+        },
+        is_group_msg,
+    ))
 }
 
 pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsParsedAction> {
@@ -6210,7 +6247,7 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
         collect_messages_from_node(&unwrapped, is_group_cmd, my_uid, send2me_id, &mut actions);
         if is_e2ee_cmd {
             for act in &mut actions[start_idx..] {
-                if let WsParsedAction::Message(ref mut msg) = act {
+                if let WsParsedAction::Message { ref mut msg, .. } = act {
                     let trimmed = msg.text.trim();
                     let looks_ciphertext = trimmed.is_empty()
                         || trimmed == "[Tin nhắn không hỗ trợ]"
@@ -7140,7 +7177,9 @@ fn push_single_item(
         out.push(WsParsedAction::PollUpdated { thread_id, poll_id });
         return;
     }
-    if let Some(msg) = parse_chat_message(effective, None, my_uid, send2me_id, in_group_bucket) {
+    if let Some((msg, is_group)) =
+        parse_chat_message_with_group(effective, None, my_uid, send2me_id, in_group_bucket)
+    {
         let mt_low = msg.msg_type.trim().to_ascii_lowercase();
         if msg.is_recalled && !matches!(mt_low.as_str(), "chat.delete.everyone" | "-27") {
             out.push(WsParsedAction::Recalled {
@@ -7149,7 +7188,10 @@ fn push_single_item(
                 cli_msg_id: msg.cli_msg_id,
             });
         } else {
-            out.push(WsParsedAction::Message(Box::new(msg)));
+            out.push(WsParsedAction::Message {
+                msg: Box::new(msg),
+                is_group,
+            });
         }
     }
 }
@@ -11694,7 +11736,8 @@ mod tests {
         let a_501 = parse_ws_event(&ev_501, "456", "");
         assert_eq!(a_501.len(), 2);
         match &a_501[0] {
-            WsParsedAction::Message(m) => {
+            WsParsedAction::Message { msg: m, is_group } => {
+                assert!(!is_group);
                 assert_eq!(m.msg_id, "83001");
                 assert_eq!(m.cli_msg_id.as_deref(), Some("1780000000003"));
                 assert_eq!(m.ts, 1_780_000_000_450);
@@ -11907,7 +11950,7 @@ mod tests {
         };
         let a_510 = parse_ws_event(&ev_510, "456", "");
         assert_eq!(a_510.len(), 2);
-        assert!(matches!(&a_510[0], WsParsedAction::Message(m) if m.msg_id == "7001"));
+        assert!(matches!(&a_510[0], WsParsedAction::Message { msg: m, is_group: false } if m.msg_id == "7001"));
         assert!(matches!(
             &a_510[1],
             WsParsedAction::Read { thread_id, is_unread, last_msg_id }
@@ -12228,7 +12271,7 @@ mod tests {
         assert_eq!(actions.len(), 7);
         assert!(matches!(
             &actions[0],
-            WsParsedAction::Message(m) if m.msg_id == "90001" && m.msg_type == "chat.poll"
+            WsParsedAction::Message { msg: m, is_group: true } if m.msg_id == "90001" && m.msg_type == "chat.poll"
         ));
         for (idx, act) in actions.iter().enumerate().take(6).skip(1) {
             assert!(
@@ -12242,7 +12285,7 @@ mod tests {
         }
         assert!(matches!(
             &actions[6],
-            WsParsedAction::Message(m)
+            WsParsedAction::Message { msg: m, is_group: true }
                 if m.msg_id == "90007"
                     && m.msg_type == "chat.text"
                     && m.text == "Mình đã bình chọn xong rồi nhé!"
@@ -12362,7 +12405,7 @@ mod tests {
         assert_eq!(a_551.len(), 1);
         assert!(matches!(
             &a_551[0],
-            WsParsedAction::Message(m)
+            WsParsedAction::Message { msg: m, is_group: false }
                 if m.thread_id == "666555444" && m.text == "Chào bạn (E2EE)"
         ));
 
@@ -12387,7 +12430,7 @@ mod tests {
         assert_eq!(a_552.len(), 1);
         assert!(matches!(
             &a_552[0],
-            WsParsedAction::Message(m)
+            WsParsedAction::Message { msg: m, is_group: true }
                 if m.thread_id == "999888" && m.text == "Tin nhóm E2EE"
         ));
 
@@ -12417,12 +12460,12 @@ mod tests {
         assert_eq!(a_unknown.len(), 2);
         assert!(matches!(
             &a_unknown[0],
-            WsParsedAction::Message(m)
+            WsParsedAction::Message { msg: m, is_group: false }
                 if m.thread_id == "333222111" && m.text == "Mình hỏi mua hàng"
         ));
         assert!(matches!(
             &a_unknown[1],
-            WsParsedAction::Message(m)
+            WsParsedAction::Message { msg: m, is_group: false }
                 if m.thread_id == "444333222" && m.text == "Alo shop ơi"
         ));
     }
@@ -13075,7 +13118,7 @@ mod tests {
         };
         let page_actions = parse_ws_event(&ev_page, "456", "");
         assert_eq!(page_actions.len(), 1);
-        assert!(matches!(&page_actions[0], WsParsedAction::Message(m) if m.msg_id == "oa-msg-1"));
+        assert!(matches!(&page_actions[0], WsParsedAction::Message { msg: m, is_group: false } if m.msg_id == "oa-msg-1"));
 
         assert!(is_reaction_ws_cmd(CMD_CTRL_PUSH_CLEAR_REACT));
         let ev_613 = WsEvent {
@@ -13267,7 +13310,7 @@ mod tests {
         let cipher_actions = parse_ws_event(&ev_e2ee_cipher, "456", "");
         assert!(matches!(
             cipher_actions.first(),
-            Some(WsParsedAction::Message(m)) if m.msg_type == "chat.e2ee"
+            Some(WsParsedAction::Message { msg: m, is_group: false }) if m.msg_type == "chat.e2ee"
         ));
 
         let ev_rich = WsEvent {
@@ -13290,7 +13333,8 @@ mod tests {
         };
         let rich_actions = parse_ws_event(&ev_rich, "456", "");
         match rich_actions.first() {
-            Some(WsParsedAction::Message(m)) => {
+            Some(WsParsedAction::Message { msg: m, is_group }) => {
+                assert!(*is_group);
                 assert_eq!(m.urgency, 2);
                 assert_eq!(m.mentions.len(), 1);
                 assert_eq!(m.mentions[0].uid, "456");
@@ -14038,7 +14082,7 @@ mod tests {
         let msg_actions = parse_ws_event(&msg_ev, "999", "s2m-999");
         assert!(msg_actions.iter().any(|a| matches!(
             a,
-            WsParsedAction::Message(m) if m.msg_id == "8001001" && m.ttl_ms == 86_400_000
+            WsParsedAction::Message { msg: m, .. } if m.msg_id == "8001001" && m.ttl_ms == 86_400_000
         )));
 
         let ctrl_ev = WsEvent {
@@ -14823,7 +14867,7 @@ mod tests {
         let msgs: Vec<&MessageDto> = parsed
             .iter()
             .filter_map(|a| match a {
-                WsParsedAction::Message(m) => Some(m.as_ref()),
+                WsParsedAction::Message { msg: m, .. } => Some(m.as_ref()),
                 _ => None,
             })
             .collect();
@@ -14899,5 +14943,84 @@ mod tests {
             }),
         };
         assert_eq!(params_ev.call_id(), 666_789);
+    }
+
+    #[test]
+    fn parse_ws_event_preserves_is_group_flag_for_group_and_mixed_frames() {
+        let ev_group_push = WsEvent {
+            cmd: CMD_PUSH_MSG_GROUP,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "groupMsgs": [
+                        {
+                            "msgId": "gm-9001",
+                            "uidFrom": "111222333",
+                            "idTo": "5395913642515349161",
+                            "dName": "Nguyễn Văn A",
+                            "content": "Tin mới trong nhóm vừa xóa",
+                            "msgType": "webchat",
+                            "ts": 1_798_000_001_000_i64
+                        }
+                    ]
+                }
+            }),
+        };
+        let grp_actions = parse_ws_event(&ev_group_push, "456", "");
+        assert_eq!(grp_actions.len(), 1);
+        match &grp_actions[0] {
+            WsParsedAction::Message { msg, is_group } => {
+                assert!(*is_group);
+                assert_eq!(msg.thread_id, "5395913642515349161");
+                assert_eq!(msg.sender_id, "111222333");
+                assert_eq!(msg.sender_name, "Nguyễn Văn A");
+            }
+            other => panic!("expected group message action, got {other:?}"),
+        }
+
+        let ev_mixed_get = WsEvent {
+            cmd: CMD_GET_MSG,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "msgs": [
+                        {
+                            "msgId": "dm-9002",
+                            "uidFrom": "111222333",
+                            "idTo": "456",
+                            "dName": "Nguyễn Văn A",
+                            "content": "Tin riêng 1-1",
+                            "msgType": "webchat",
+                            "ts": 1_798_000_002_000_i64
+                        }
+                    ],
+                    "groupMsgs": [
+                        {
+                            "msgId": "gm-9003",
+                            "uidFrom": "111222333",
+                            "idTo": "5395913642515349161",
+                            "dName": "Nguyễn Văn A",
+                            "content": "Tin nhóm từ CMD_GET_MSG",
+                            "msgType": "webchat",
+                            "ts": 1_798_000_003_000_i64
+                        }
+                    ]
+                }
+            }),
+        };
+        let mixed_actions = parse_ws_event(&ev_mixed_get, "456", "");
+        assert_eq!(mixed_actions.len(), 2);
+        assert!(matches!(
+            &mixed_actions[0],
+            WsParsedAction::Message { msg, is_group: false }
+                if msg.msg_id == "dm-9002" && msg.thread_id == "111222333"
+        ));
+        assert!(matches!(
+            &mixed_actions[1],
+            WsParsedAction::Message { msg, is_group: true }
+                if msg.msg_id == "gm-9003" && msg.thread_id == "5395913642515349161"
+        ));
     }
 }

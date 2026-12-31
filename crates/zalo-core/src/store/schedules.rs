@@ -1415,14 +1415,51 @@ impl MessageStore {
         if p.is_empty() {
             return Ok(false);
         }
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(1) FROM scheduled_messages WHERE attachment_path = ?1",
+        // A completed one-shot keeps its path for display, but cannot be sent again.
+        // Pending, sending, failed, missed and cancelled rows can still need the file.
+        let in_use: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduled_messages
+                           WHERE status != 'sent' AND attachment_path = ?1)",
             params![p],
             |r| r.get(0),
         )?;
-        Ok(count > 0)
+        if in_use {
+            return Ok(true);
+        }
+        // Fallback scan covers legacy v4 AEAD-encrypted (`enc:v1:`) rows and Windows path casing.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, attachment_path FROM scheduled_messages
+             WHERE status != 'sent' AND attachment_path != ''",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let raw_att: String = row.get(1)?;
+            let decoded = self.cipher.decrypt_str(&sched_aad(&id), &raw_att)?;
+            if same_attachment_path(decoded.trim(), p) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
+}
+
+fn same_attachment_path(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    // Keep a shared file on ambiguous matches. Windows paths can contain
+    // non-ASCII letters (e.g. Đơn.pdf) as well as either directory separator.
+    #[cfg(windows)]
+    {
+        let normalize = |path: &str| path.replace('/', "\\").to_uppercase();
+        normalize(left) == normalize(right)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub fn expand_schedule_recipient_template(

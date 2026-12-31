@@ -21,6 +21,7 @@ export interface DrawerMediaStoreTabEntry extends MediaSlice {
   fetched: boolean;
   // Survives a failed request, including when the drawer is closed and reopened.
   requestCursor?: string | null;
+  requestId?: number;
   // A disconnected slice is not displayed until the server confirms the join.
   pendingTail?: MediaSlice;
 }
@@ -42,6 +43,7 @@ function appendUnique(items: MediaStoreItemDto[], more: MediaStoreItemDto[]) {
 export function requestDrawerPage(
   prev: DrawerMediaStoreTabEntry | undefined,
   cursor: string | null,
+  requestId?: number,
 ): DrawerMediaStoreTabEntry {
   return {
     items: prev?.items ?? [],
@@ -49,9 +51,15 @@ export function requestDrawerPage(
     lastId: prev?.lastId ?? null,
     pendingTail: prev?.pendingTail,
     requestCursor: cursor,
+    ...(requestId !== undefined && { requestId }),
     loading: true,
     fetched: false,
   };
+}
+
+// A reopened tab may reuse the same cursor while its previous request is in flight.
+export function ownsDrawerRequest(page: DrawerMediaStoreTabEntry | undefined, requestId: number) {
+  return page?.loading === true && page.requestId === requestId;
 }
 
 export function receiveDrawerPage(

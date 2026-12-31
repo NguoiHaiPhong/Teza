@@ -857,7 +857,7 @@ export function ScreenshotEditorModal({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex flex-col bg-black/90 text-slate-100 backdrop-blur-sm"
+      className="fixed inset-x-0 top-9 bottom-0 z-[70] flex flex-col bg-black/90 text-slate-100 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label={t("screenshotEditorTitle")}

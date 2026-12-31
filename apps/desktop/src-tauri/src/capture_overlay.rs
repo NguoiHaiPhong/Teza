@@ -1143,7 +1143,7 @@ pub(crate) async fn capture_save_rgba_dialog(
 pub(crate) async fn capture_local_ocr_status(
     state: State<'_, AppState>,
 ) -> Result<LocalOcrStatusDto, String> {
-    Ok(state.local_ocr.status(&state.paths.root))
+    Ok(state.local_ocr.status(&state.shared_root))
 }
 
 #[tauri::command]
@@ -1155,7 +1155,7 @@ pub(crate) async fn capture_local_ocr_install(
     let app_emit = app.clone();
     state
         .local_ocr
-        .ensure_downloaded(&state.paths.root, &relay_cfg, move |progress| {
+        .ensure_downloaded(&state.shared_root, &relay_cfg, move |progress| {
             let _ = app_emit.emit("teza://local-ocr-progress", &progress);
         })
         .await
@@ -1165,7 +1165,7 @@ pub(crate) async fn capture_local_ocr_install(
 pub(crate) async fn capture_local_ocr_delete(
     state: State<'_, AppState>,
 ) -> Result<LocalOcrStatusDto, String> {
-    state.local_ocr.delete_models(&state.paths.root)
+    state.local_ocr.delete_models(&state.shared_root)
 }
 
 #[tauri::command]
@@ -1192,7 +1192,7 @@ pub(crate) async fn capture_ocr_rgba(
     let ai_cfg = state.ai_config.lock().await.clone();
     let relay_cfg = state.relay_cfg.lock().await.clone();
     let ai_available = zalo_core::ai::is_ai_vision_ocr_available(&ai_cfg, &relay_cfg);
-    let data_root = state.paths.root.clone();
+    let data_root = state.shared_root.clone();
     let local_vi_models_present = local_ocr::are_ppocr_models_present(&data_root);
     let mut local_vi_installed = local_ocr::are_local_ocr_models_installed(&data_root);
 

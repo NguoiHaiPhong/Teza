@@ -4419,6 +4419,90 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
 }
 
 #[test]
+fn scheduled_attachment_path_reference_handles_plaintext_case_and_row_encrypted_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-sched-attref-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sched_attref.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let snap_path = r"J:\Teza\scheduled_snapshots\snap_001__ĐƠN XIN PHÉP.pdf";
+    let base_ts = 1_800_000_000_000i64;
+    let s1 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u1".into(),
+            thread_title: "User 1".into(),
+            thread_kind: "direct".into(),
+            text: "Doc 1".into(),
+            attachment_path: snap_path.into(),
+            send_at_ts: base_ts,
+            ..Default::default()
+        })
+        .unwrap();
+    let s2 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u2".into(),
+            thread_title: "User 2".into(),
+            thread_kind: "direct".into(),
+            text: "Doc 2".into(),
+            attachment_path: snap_path.into(),
+            send_at_ts: base_ts + 60_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Simulate a legacy v4 / row-level AEAD-encrypted attachment_path on s2.
+    let enc_s2 = store
+        .cipher
+        .encrypt_row_v4(&sched_aad(&s2.id), snap_path)
+        .unwrap();
+    assert!(enc_s2.starts_with(ENC_PREFIX));
+    store
+        .conn
+        .execute(
+            "UPDATE scheduled_messages SET attachment_path = ?1 WHERE id = ?2",
+            params![enc_s2, &s2.id],
+        )
+        .unwrap();
+
+    // Exact match and Windows case-insensitive match both succeed while s1 exists.
+    assert!(store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+    if cfg!(windows) {
+        assert!(store
+            .is_scheduled_attachment_path_referenced(&snap_path.to_ascii_lowercase())
+            .unwrap());
+    }
+
+    // Deleting s1 leaves only the row-encrypted s2; snapshot MUST remain referenced!
+    assert!(store.delete_scheduled_message(&s1.id).unwrap());
+    assert!(store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+    if cfg!(windows) {
+        assert!(store
+            .is_scheduled_attachment_path_referenced(&snap_path.to_ascii_uppercase())
+            .unwrap());
+    }
+
+    assert_eq!(
+        store.is_scheduled_attachment_path_referenced(&snap_path.to_lowercase()).unwrap(),
+        cfg!(windows)
+    );
+    assert_eq!(
+        store.is_scheduled_attachment_path_referenced(&snap_path.replace('\\', "/")).unwrap(),
+        cfg!(windows)
+    );
+    store.complete_scheduled_message(&s2.id, base_ts + 60_000).unwrap();
+    assert!(!store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+
+    // Removing the completed row should leave the path unreferenced.
+    assert!(store.delete_scheduled_message(&s2.id).unwrap());
+    assert!(!store.is_scheduled_attachment_path_referenced(snap_path).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
     let dir = std::env::temp_dir().join(format!("teza-store-localapi-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -7672,6 +7756,182 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
         "Chào bạn ngày mới"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deleted_group_resurrection_keeps_group_kind_self_heals_and_refreshes_meta() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-deleted-group-resurrect-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("del_grp.db")).unwrap();
+
+    let gid = "5395913642515349161";
+    let t_old = 1_798_000_001_000_i64;
+    let t_clear = 1_798_000_005_000_i64;
+    let t_new = 1_798_000_010_000_i64;
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Nhóm Dự Án".into(),
+            original_name: "Nhóm Dự Án".into(),
+            alias: String::new(),
+            avatar: "https://example.com/grp.jpg".into(),
+            kind: ThreadKind::Group,
+            last_preview: "An: Tin cũ".into(),
+            last_ts: t_old,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: t_old,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+            birthday_sdob: String::new(),
+        })
+        .unwrap();
+
+    // User deletes group conversation & history.
+    let _ = store.clear_and_delete_thread(gid, t_clear).unwrap();
+    assert!(store.get_thread_row(gid).unwrap().is_none());
+
+    // A sync with last_ts == 0 (<= watermark) MUST NOT resurrect the deleted group.
+    let group_sync_meta = ThreadDto {
+        id: gid.into(),
+        title: "Nhóm Dự Án".into(),
+        original_name: "Nhóm Dự Án".into(),
+        alias: String::new(),
+        avatar: "https://example.com/grp.jpg".into(),
+        kind: ThreadKind::Group,
+        last_preview: String::new(),
+        last_ts: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+        ttl_ms: 0,
+        birthday_sdob: String::new(),
+    };
+    store.upsert_thread_synced(&group_sync_meta).unwrap();
+    assert!(store.get_thread_row(gid).unwrap().is_none());
+
+    // A new group WS message arrives when group_meta_cache is cold:
+    // fallback_kind = Group, fallback_title = None (NEVER the sender's name!).
+    let created = store
+        .update_thread_preview_with_fallback_kind_and_meta(
+            gid,
+            "Nguyễn Văn A: Họp lúc 3h nhé",
+            t_new,
+            true,
+            false,
+            Some(ThreadKind::Group),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(created);
+    let resurrected = store.get_thread_row(gid).unwrap().unwrap();
+    assert_eq!(resurrected.kind, ThreadKind::Group);
+    assert_eq!(resurrected.title, gid);
+    assert_eq!(resurrected.last_preview, "Nguyễn Văn A: Họp lúc 3h nhé");
+    assert_eq!(resurrected.unread_count, 1);
+    assert!(store
+        .list_unresolved_group_thread_ids(20)
+        .unwrap()
+        .contains(&gid.to_string()));
+
+    // Next sync with last_ts == 0 (<= watermark) MUST refresh metadata on the already-resurrected row
+    // without touching last_ts, last_preview, or unread_count.
+    store.upsert_thread_synced(&group_sync_meta).unwrap();
+    let healed_by_sync = store.get_thread_row(gid).unwrap().unwrap();
+    assert_eq!(healed_by_sync.kind, ThreadKind::Group);
+    assert_eq!(healed_by_sync.title, "Nhóm Dự Án");
+    assert_eq!(healed_by_sync.avatar, "https://example.com/grp.jpg");
+    assert_eq!(healed_by_sync.last_ts, t_new);
+    assert_eq!(healed_by_sync.last_preview, "Nguyễn Văn A: Họp lúc 3h nhé");
+    assert_eq!(healed_by_sync.unread_count, 1);
+    assert!(store.list_unresolved_group_thread_ids(20).unwrap().is_empty());
+
+    // Self-healing case: simulate an already-corrupted row from the old bug
+    // (kind = 'direct', title = sender name, preview without sender prefix).
+    let gid2 = "5395913642515349162";
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid2.into(),
+            title: "Nguyễn Văn A".into(),
+            original_name: "Nguyễn Văn A".into(),
+            alias: String::new(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Alo cả nhà".into(),
+            last_ts: t_new,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+            birthday_sdob: String::new(),
+        })
+        .unwrap();
+    let _ = store
+        .update_thread_preview_with_fallback_kind_and_meta(
+            gid2,
+            "Trần B: Ok anh",
+            t_new + 1_000,
+            true,
+            false,
+            Some(ThreadKind::Group),
+            Some("Nhóm Vận Hành"),
+            Some("https://example.com/ops.jpg"),
+        )
+        .unwrap();
+    let healed2 = store.get_thread_row(gid2).unwrap().unwrap();
+    assert_eq!(healed2.kind, ThreadKind::Group);
+    assert_eq!(healed2.title, "Nhóm Vận Hành");
+    assert_eq!(healed2.original_name, "Nhóm Vận Hành");
+    assert_eq!(healed2.avatar, "https://example.com/ops.jpg");
+    assert_eq!(healed2.last_preview, "Trần B: Ok anh");
+
+    // A WS group message can arrive before any metadata is available.
+    let unknown = "5395913642515349163";
+    store.update_thread_preview_with_fallback_kind_and_meta(
+        unknown, "old", t_new, false, false, Some(ThreadKind::Direct),
+        Some("Alice"), Some("person.png"),
+    ).unwrap();
+    store.update_thread_preview_with_fallback_kind_and_meta(
+        unknown, "Bob: hi", t_new + 1_000, true, false, Some(ThreadKind::Group), None, None,
+    ).unwrap();
+    let pending = store.get_thread_by_id(unknown).unwrap().unwrap();
+    assert_eq!(pending.kind, ThreadKind::Group);
+    assert_eq!(pending.title, unknown);
+    assert!(pending.original_name.is_empty() && pending.avatar.is_empty());
+    assert_eq!(store.list_unresolved_group_thread_ids(60).unwrap(), vec![unknown]);
+    assert!(!store.resolve_known_group_profiles().unwrap().contains_key(unknown));
+    store.upsert_group_thread_profile_meta(unknown, "Team", "team.png").unwrap();
+    let resolved = store.get_thread_by_id(unknown).unwrap().unwrap();
+    assert_eq!(resolved.title, "Team");
+    assert_eq!(resolved.avatar, "team.png");
+    assert_eq!(resolved.unread_count, 1);
+    assert_eq!(resolved.last_preview, "Bob: hi");
+    assert!(store.list_unresolved_group_thread_ids(60).unwrap().is_empty());
+
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -16169,4 +16429,188 @@ fn upgrade_existing_v5_db_creates_saved_media_library_and_birthday_notes() {
 
     drop(reopened);
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn refresh_group_preview_without_rewind_preserves_newer_preview_and_unread() {
+    let temp = phase3_temp_dir("refresh-group-preview-no-rewind");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+
+    // Case A: group thread with server preview/unread and zero local messages.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "g-hydrate-1".into(),
+            title: "Nhóm Sản Xuất".into(),
+            kind: ThreadKind::Group,
+            last_preview: "An: Tin mới từ server".into(),
+            last_ts: 1_798_500_200_000,
+            unread_count: 4,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "An: Tin mới từ server");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case B: only an older local message exists (msg_ts < thread_ts) -> must not rewind.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-old-1".into(),
+            thread_id: "g-hydrate-1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin cũ hôm qua".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_798_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "An: Tin mới từ server");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case C: latest local message matches thread_ts and current preview lacks sender prefix.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-latest-2".into(),
+            thread_id: "g-hydrate-1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Bình".into(),
+            text: "Chào cả nhóm".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_798_500_200_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE threads SET last_preview = ?1, unread_count = 4 WHERE id = ?2",
+            params!["Chào cả nhóm", "g-hydrate-1"],
+        )
+        .unwrap();
+    assert!(store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+    let row = store.get_thread_by_id("g-hydrate-1").unwrap().unwrap();
+    assert_eq!(row.last_preview, "Bình: Chào cả nhóm");
+    assert_eq!(row.last_ts, 1_798_500_200_000);
+    assert_eq!(row.unread_count, 4);
+
+    // Case D: idempotent when already up-to-date.
+    assert!(!store.refresh_group_preview_without_rewind("g-hydrate-1").unwrap());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn upsert_thread_watermark_refresh_never_downgrades_group_to_direct() {
+    let temp = phase3_temp_dir("watermark-no-group-downgrade");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+
+    // 1) Resurrected group thread with an active clear watermark: stale Direct upsert
+    //    (last_ts <= cleared_before_ts) must NOT downgrade kind or overwrite group title/avatar.
+    let gid = "5395913642515349161";
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Nhóm Giao Hàng".into(),
+            original_name: "Nhóm Giao Hàng".into(),
+            avatar: "https://example.com/group.jpg".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_798_500_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = store.clear_and_delete_thread(gid, 1_798_500_150_000).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Nhóm Giao Hàng".into(),
+            original_name: "Nhóm Giao Hàng".into(),
+            avatar: "https://example.com/group.jpg".into(),
+            kind: ThreadKind::Group,
+            last_preview: "Lan: Đã nhận".into(),
+            last_ts: 1_798_500_200_000,
+            last_read_in_ts: 1_798_500_100_000,
+            unread_count: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Enters clear-watermark branch (last_ts <= 1_798_500_150_000) with misclassified Direct kind.
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Lan".into(),
+            original_name: "Lan".into(),
+            avatar: "https://example.com/lan.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Đã nhận".into(),
+            last_ts: 1_798_500_140_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let row = store.get_thread_by_id(gid).unwrap().unwrap();
+    assert_eq!(row.kind, ThreadKind::Group);
+    assert_eq!(row.title, "Nhóm Giao Hàng");
+    assert_eq!(row.avatar, "https://example.com/group.jpg");
+
+    // 2) Enters main ON CONFLICT branch (last_ts > clear watermark) with misclassified Direct kind.
+    store
+        .upsert_thread(&ThreadDto {
+            id: gid.into(),
+            title: "Lan".into(),
+            original_name: "Lan".into(),
+            avatar: "https://example.com/lan.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Đã nhận".into(),
+            last_ts: 1_798_500_180_000,
+            last_read_in_ts: 1_798_500_200_000,
+            unread_count: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let row2 = store.get_thread_by_id(gid).unwrap().unwrap();
+    assert_eq!(row2.kind, ThreadKind::Group);
+    assert_eq!(row2.title, "Nhóm Giao Hàng");
+    assert_eq!(row2.avatar, "https://example.com/group.jpg");
+    assert_eq!(row2.last_read_in_ts, 1_798_500_200_000);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn stale_direct_alias_cannot_rename_or_clear_a_group() {
+    let temp = phase3_temp_dir("stale-direct-alias");
+    let mut store = MessageStore::open(&temp.join("msg.db")).unwrap();
+    let group = ThreadDto {
+        id: "1234567890".into(),
+        title: "Group".into(),
+        original_name: "Group".into(),
+        alias: "Team".into(),
+        kind: ThreadKind::Group,
+        last_ts: 1_798_500_100_000,
+        ..Default::default()
+    };
+    store.upsert_thread(&group).unwrap();
+    for alias in ["Person", ""] {
+        let direct = ThreadDto {
+            id: group.id.clone(),
+            title: "Contact".into(),
+            alias: alias.into(),
+            last_ts: group.last_ts - 2_000,
+            ..Default::default()
+        };
+        store.upsert_thread(&direct).unwrap();
+        assert_eq!(store.get_thread_by_id(&group.id).unwrap().unwrap().alias, "Team");
+        store.upsert_threads_synced_batch_with_aliases(&[(&direct, true, false)], true).unwrap();
+        assert_eq!(store.get_thread_by_id(&group.id).unwrap().unwrap().alias, "Team");
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(temp);
 }

@@ -37,7 +37,7 @@ use zalo_core::ai::{
 };
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::{
-    canonicalize_reaction_emoji, clean_group_id, format_thread_preview, normalize_ts_ms,
+    canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms,
 };
 use zalo_core::chat::threads;
 use zalo_core::chat::{strip_vi_accents, FolderFilter, MessageDto, ThreadDto, ThreadKind};
@@ -3500,36 +3500,16 @@ async fn persist_sent_message(
     ctx: &McpServerContext,
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
-    let (saved_msg, merged_into_existing, created) = {
+    let saved = {
         let mut store = ctx.deps.store.lock().await;
-        let (saved, merged_existing) = if crate::commands::chat::is_reminder_for_dedupe(&msg) {
-            let (m, updated_existing, _deleted) = store
-                .upsert_or_merge_reminder_message(&msg)
-                .map_err(|e| e.to_string())?;
-            (m, updated_existing)
-        } else {
-            store.upsert_message(&msg).map_err(|e| e.to_string())?;
-            (msg, false)
-        };
-        let preview = format_thread_preview(&saved.text, true, "", false);
-        let created = store
-            .update_thread_preview_returning_created(&saved.thread_id, &preview, saved.ts, false, true)
-            .unwrap_or(false);
-        (saved, merged_existing, created)
+        crate::delivery::persist(&mut store, msg)?
     };
-    ctx.sink.emit_json(
-        if merged_into_existing {
-            "core://message-updated"
-        } else {
-            "core://message-new"
-        },
-        &saved_msg,
-    );
-    if created {
-        ctx.sink.emit_json("core://threads-updated", &Value::Null);
+    ctx.sink.emit_json(saved.event, &saved.message);
+    if saved.created_thread {
+        ctx.sink.emit_json(crate::delivery::THREADS_UPDATED, &Value::Null);
     }
     ctx.sink.notify_gdrive_sync();
-    Ok(saved_msg)
+    Ok(saved.message)
 }
 
 async fn tool_get_account_info(ctx: &McpServerContext) -> Result<(String, Value), String> {
@@ -4315,7 +4295,7 @@ async fn tool_send_message(
             }
         }
     } else {
-        match messaging::send_text(&sess_snapshot, &thread_id, kind, &text).await {
+        match crate::delivery::send_plain(&sess_snapshot, &thread_id, kind, &text).await {
             Ok(m) => m,
             Err(e) => {
                 let err = handle_session_error(ctx, e, "Gửi tin nhắn thất bại").await;
@@ -4417,7 +4397,7 @@ async fn tool_send_attachment(
         .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
 
     if saved.msg_type == "chat.file" && !caption.trim().is_empty() {
-        match messaging::send_text(&sess_snapshot, &thread_id, kind, caption.trim()).await {
+        match crate::delivery::send_plain(&sess_snapshot, &thread_id, kind, caption.trim()).await {
             Ok(cap_msg) => {
                 let _ = persist_sent_message(ctx, cap_msg).await;
             }
@@ -5201,9 +5181,10 @@ async fn tool_manage_schedule(
             };
             if ok {
                 if existing.snapshot_attachment && !existing.attachment_path.trim().is_empty() {
-                    crate::scheduler::remove_attachment_snapshot_if_managed(
+                    crate::scheduler::remove_attachment_snapshot_if_unreferenced(
                         &ctx.paths.root,
                         &existing.attachment_path,
+                        &ctx.deps.store,
                     )
                     .await;
                 }
@@ -8024,7 +8005,7 @@ async fn tool_miniapp_submit_to_group(
             Some(&packed.manifest.name),
         ) {
             if let Ok(sent_msg) =
-                messaging::send_text(&sess_snapshot, &group_id, ThreadKind::Group, &msg_text).await
+                crate::delivery::send_plain(&sess_snapshot, &group_id, ThreadKind::Group, &msg_text).await
             {
                 let mut store = ctx.deps.store.lock().await;
                 let _ = store.upsert_message(&sent_msg);
@@ -11009,5 +10990,92 @@ mod tests {
         armed_guard.disarm();
         assert!(!armed_guard.armed.load(Ordering::Acquire));
         drop(armed_guard);
+    }
+
+    #[tokio::test]
+    async fn mcp_manage_schedule_delete_preserves_shared_snapshot_until_last_reference_removed() {
+        let cfg = AiConfig {
+            teza_access_level: TezaAccessLevel::Autonomous,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, store_arc, _, _) =
+            spawn_test_bridge("mcp_sched_shared_snap", cfg).await;
+        let token = bridge.bearer_token_for_test().to_string();
+
+        let orig = root.join("batch_report.pdf");
+        std::fs::write(&orig, b"shared-pdf-payload").unwrap();
+        let (snap_path, orig_name) =
+            crate::scheduler::create_attachment_snapshot(&root, &orig)
+                .await
+                .unwrap();
+        let snap_str = snap_path.to_string_lossy().into_owned();
+        let send_at = now_ms() + 300_000;
+
+        let (sched1_id, sched2_id) = {
+            let store = store_arc.lock().await;
+            let mk = |tid: &str| NewScheduledMessageInput {
+                thread_id: tid.into(),
+                thread_title: tid.into(),
+                thread_kind: "direct".into(),
+                text: "Báo cáo".into(),
+                attachment_path: snap_str.clone(),
+                snapshot_attachment: true,
+                attachment_source_name: orig_name.clone(),
+                send_at_ts: send_at,
+                batch_id: "batch-mcp-shared".into(),
+                ..Default::default()
+            };
+            let s1 = store.create_scheduled_message(&mk("u-1")).unwrap();
+            let s2 = store.create_scheduled_message(&mk("u-2")).unwrap();
+            (s1.id, s2.id)
+        };
+
+        // Deleting the first schedule must retain the shared snapshot for the second schedule.
+        let (st1, resp1) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 90,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_schedule",
+                    "arguments": { "schedule_id": sched1_id, "action": "delete" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert!(resp1["result"].get("isError").is_none());
+        assert!(
+            snap_path.is_file(),
+            "shared snapshot must survive while another schedule still references it"
+        );
+
+        // Deleting the final schedule must remove the managed snapshot without touching the original file.
+        let (st2, resp2) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_schedule",
+                    "arguments": { "schedule_id": sched2_id, "action": "delete" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert!(resp2["result"].get("isError").is_none());
+        assert!(
+            !snap_path.exists(),
+            "managed snapshot should be removed after the last schedule referencing it is deleted"
+        );
+        assert!(orig.is_file());
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

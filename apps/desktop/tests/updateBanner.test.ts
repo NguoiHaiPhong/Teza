@@ -222,17 +222,18 @@ test("computeUpdateRetryDelayMs returns bounded backoff schedule and stops after
 test("App.tsx wires periodic, focus/visibility, online, and relay update checks with full-shell banner", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const appSrc = readFileSync(join(here, "../src/App.tsx"), "utf8");
-  assert.ok(appSrc.includes("UPDATE_PERIODIC_INTERVAL_MS"));
-  assert.ok(appSrc.includes("UPDATE_FOCUS_STALE_MS"));
-  assert.ok(appSrc.includes("computeUpdateRetryDelayMs("));
-  assert.ok(appSrc.includes("shouldRunBackgroundUpdateCheck("));
+  const updates = readFileSync(join(here, "../src/app/updates/useAppUpdates.ts"), "utf8");
+  assert.ok(updates.includes("UPDATE_PERIODIC_INTERVAL_MS"));
+  assert.ok(updates.includes("UPDATE_FOCUS_STALE_MS"));
+  assert.ok(updates.includes("computeUpdateRetryDelayMs("));
+  assert.ok(updates.includes("shouldRunBackgroundUpdateCheck("));
   assert.ok(
-    appSrc.includes("window.setInterval(() => {"),
-    "App.tsx must run periodic background update checks",
+    updates.includes("window.setInterval(() => {"),
+    "useAppUpdates must run periodic background update checks",
   );
   assert.ok(
-    appSrc.includes('window.addEventListener("online", triggerOnlineCheck)'),
-    "App.tsx must re-check updates when network reconnects",
+    updates.includes('window.addEventListener("online", triggerOnlineCheck)'),
+    "useAppUpdates must re-check updates when network reconnects",
   );
   assert.ok(
     appSrc.includes('ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 flex-col overflow-hidden"'),

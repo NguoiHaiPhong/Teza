@@ -13,7 +13,6 @@ use zalo_core::ai::{
 };
 use zalo_core::antigravity_acp::{AcpPermissionCallback, AcpPermissionPrompt};
 use zalo_core::chat::messaging;
-use zalo_core::chat::parser::format_thread_preview;
 use zalo_core::chat::ThreadKind;
 use zalo_core::media_vault::MediaVault;
 use zalo_core::session::{Session, SessionError};
@@ -140,11 +139,44 @@ pub async fn create_attachment_snapshot(
     Ok((dst_path, orig_name))
 }
 
+// The DB stops counting a recipient at "sent", before captions and asynchronous
+// vault ingest finish. All deletion paths (including MCP) share this per-file gate.
+fn snapshot_gate(path: &str) -> Arc<RwLock<()>> {
+    type Gates = std::collections::HashMap<String, std::sync::Weak<RwLock<()>>>;
+    static GATES: std::sync::OnceLock<std::sync::Mutex<Gates>> = std::sync::OnceLock::new();
+    let mut gates = GATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = snapshot_cleanup_key(path);
+    if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, v| v.strong_count() != 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+async fn hold_snapshot(item: &ScheduledMessageDto) -> Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>> {
+    if !item.snapshot_attachment || item.attachment_path.trim().is_empty() {
+        return None;
+    }
+    Some(Arc::new(snapshot_gate(&item.attachment_path).read_owned().await))
+}
+
+#[cfg(test)]
 pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_str: &str) {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
         return;
     }
+    let _exclusive = snapshot_gate(trimmed).write_owned().await;
+    // A later recipient may have extended the deadline while we waited for ingest.
+    if !claim_snapshot_cleanup_if_due(&snapshot_cleanup_key(trimmed), std::time::Instant::now()) {
+        return;
+    }
+    unlink_managed_snapshot(teza_data_root, trimmed).await;
+}
+
+async fn unlink_managed_snapshot(teza_data_root: &Path, trimmed: &str) {
     let snap_dir = teza_data_root.join(SCHEDULED_SNAPSHOTS_DIR);
     let Ok(snap_root) = std::fs::canonicalize(&snap_dir) else {
         return;
@@ -154,6 +186,168 @@ pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_s
     };
     if target.starts_with(&snap_root) && target != snap_root {
         let _ = tokio::fs::remove_file(target).await;
+    }
+}
+
+/// Non-blocking snapshot cleanup for explicit user/MCP schedule delete & edit commands.
+/// Re-checks DB references AFTER acquiring the per-file exclusive gate so new schedules
+/// added while waiting on async vault ingest are never orphaned, and spawns the wait in the
+/// background if an ingest lease is currently active so interactive UI/MCP calls never stall.
+pub async fn remove_attachment_snapshot_if_unreferenced(
+    teza_data_root: &Path,
+    path_str: &str,
+    store: &Arc<Mutex<MessageStore>>,
+) {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let gate = snapshot_gate(trimmed);
+    if let Ok(_exclusive) = gate.clone().try_write_owned() {
+        let in_use = {
+            let db = store.lock().await;
+            db.is_scheduled_attachment_path_referenced(trimmed)
+                .unwrap_or(true)
+        };
+        if !in_use {
+            clear_snapshot_cleanup_deadline(&snapshot_cleanup_key(trimmed));
+            unlink_managed_snapshot(teza_data_root, trimmed).await;
+        }
+        return;
+    }
+    let root = teza_data_root.to_path_buf();
+    let owned_path = trimmed.to_string();
+    let store_bg = store.clone();
+    tokio::spawn(async move {
+        let _exclusive = gate.write_owned().await;
+        let in_use = {
+            let db = store_bg.lock().await;
+            db.is_scheduled_attachment_path_referenced(&owned_path)
+                .unwrap_or(true)
+        };
+        if !in_use {
+            clear_snapshot_cleanup_deadline(&snapshot_cleanup_key(&owned_path));
+            unlink_managed_snapshot(&root, &owned_path).await;
+        }
+    });
+}
+
+// Multiple schedules in a batch share one snapshot. Extend the per-path grace deadline
+// on every completion so an earlier recipient's timer cannot remove the shared file
+// before a later recipient's vault ingest window finishes.
+fn snapshot_cleanup_key(path: &str) -> String {
+    let trimmed = path.trim();
+    let resolved = std::fs::canonicalize(Path::new(trimmed))
+        .unwrap_or_else(|_| PathBuf::from(trimmed));
+    let mut s = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{stripped}");
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s.replace('/', "\\").to_uppercase()
+    } else {
+        s
+    }
+}
+
+fn clear_snapshot_cleanup_deadline(key: &str) {
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(key);
+}
+
+fn snapshot_cleanup_deadlines(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static DEADLINES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    DEADLINES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_snapshot_cleanup_deadline(path: &str, deadline: std::time::Instant) -> String {
+    let key = snapshot_cleanup_key(path);
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(key.clone())
+        .and_modify(|cur| {
+            if deadline > *cur {
+                *cur = deadline;
+            }
+        })
+        .or_insert(deadline);
+    key
+}
+
+fn claim_snapshot_cleanup_if_due(key: &str, now: std::time::Instant) -> bool {
+    let mut map = snapshot_cleanup_deadlines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.get(key).copied() {
+        Some(deadline) if now < deadline => false,
+        _ => {
+            map.remove(key);
+            true
+        }
+    }
+}
+
+fn schedule_snapshot_cleanup(
+    app: &AppHandle,
+    completed: Option<&ScheduledMessageDto>,
+    claimed_epoch: Option<u64>,
+) {
+    let Some(item) = completed else { return };
+    if item.status != "sent" || !item.snapshot_attachment || item.attachment_path.trim().is_empty() {
+        return;
+    }
+    let app = app.clone();
+    let path = item.attachment_path.clone();
+    let delay = Duration::from_secs(5);
+    let key = record_snapshot_cleanup_deadline(&path, std::time::Instant::now() + delay);
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if !claim_snapshot_cleanup_if_due(&key, std::time::Instant::now()) {
+            return;
+        }
+        let Some(state) = app.try_state::<crate::AppState>() else { return };
+        remove_unused_snapshot(&state.paths.root, &path, &state.store, || {
+            is_claimed_epoch_active(&app, claimed_epoch)
+        }).await;
+    });
+}
+
+async fn remove_unused_snapshot(
+    root: &Path,
+    path: &str,
+    store: &Mutex<MessageStore>,
+    still_current: impl Fn() -> bool,
+) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !still_current() {
+        return;
+    }
+    let _exclusive = snapshot_gate(trimmed).write_owned().await;
+    if !still_current() {
+        return;
+    }
+    if !claim_snapshot_cleanup_if_due(&snapshot_cleanup_key(trimmed), std::time::Instant::now()) {
+        return;
+    }
+    let in_use = {
+        let store = store.lock().await;
+        if !still_current() {
+            return;
+        }
+        store
+            .is_scheduled_attachment_path_referenced(trimmed)
+            .unwrap_or(true)
+    };
+    if !in_use && still_current() {
+        unlink_managed_snapshot(root, trimmed).await;
     }
 }
 
@@ -714,6 +908,7 @@ async fn process_claimed_schedule(
         .await;
     }
 
+    let snapshot = hold_snapshot(&item).await;
     let kind = if item.thread_kind.trim().is_empty() {
         let store = store_arc.lock().await;
         if !is_claimed_epoch_active(app, claimed_epoch) {
@@ -824,18 +1019,16 @@ async fn process_claimed_schedule(
         if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
             return ScheduleStepOutcome::AccountSwitched;
         }
-        messaging::send_text_with_styles(
+        crate::delivery::send_text(
             &sess_snapshot,
             &item.thread_id,
             kind,
             text_trimmed,
-            &[],
-            0,
-            if item.text_styles.is_empty() {
+            crate::delivery::TextOptions::automated(if item.text_styles.is_empty() {
                 None
             } else {
                 Some(&item.text_styles)
-            },
+            }),
         )
         .await
     };
@@ -857,18 +1050,7 @@ async fn process_claimed_schedule(
                 if !is_claimed_epoch_active(app, claimed_epoch) {
                     return ScheduleStepOutcome::AccountSwitched;
                 }
-                let _ = store.upsert_message(&msg);
-                let preview = format_thread_preview(&msg.text, true, "", false);
-                let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                    &msg.thread_id,
-                    &preview,
-                    msg.ts,
-                    false,
-                    true,
-                    Some(kind),
-                    fallback_title,
-                    None,
-                );
+                crate::delivery::record_delivered(&mut store, &msg, kind, fallback_title);
                 store
                     .complete_scheduled_message(&item.id, finish_now)
                     .ok()
@@ -877,8 +1059,8 @@ async fn process_claimed_schedule(
             if !is_claimed_epoch_active(app, claimed_epoch) {
                 return ScheduleStepOutcome::AccountSwitched;
             }
-            let _ = app.emit("core://message-new", &msg);
-            let _ = app.emit("core://threads-updated", ());
+            let _ = app.emit(crate::delivery::MESSAGE_NEW, &msg);
+            let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
             emit_schedule_updated(app, updated_sched.as_ref());
 
             let followup = decide_attachment_text_followup(
@@ -895,19 +1077,17 @@ async fn process_claimed_schedule(
                 }
                 let followup_res = match followup {
                     AttachmentTextFollowup::StyledText => {
-                        messaging::send_text_with_styles(
+                        crate::delivery::send_text(
                             &sess_snapshot,
                             &item.thread_id,
                             kind,
                             text_trimmed,
-                            &[],
-                            0,
-                            Some(&item.text_styles),
+                            crate::delivery::TextOptions::automated(Some(&item.text_styles)),
                         )
                         .await
                     }
                     AttachmentTextFollowup::PlainCaption => {
-                        messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed)
+                        crate::delivery::send_plain(&sess_snapshot, &item.thread_id, kind, text_trimmed)
                             .await
                     }
                     AttachmentTextFollowup::None => unreachable!(),
@@ -929,25 +1109,13 @@ async fn process_claimed_schedule(
                             if !is_claimed_epoch_active(app, claimed_epoch) {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            let _ = store.upsert_message(&caption_msg);
-                            let cap_preview =
-                                format_thread_preview(&caption_msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &caption_msg.thread_id,
-                                &cap_preview,
-                                caption_msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                fallback_title,
-                                None,
-                            );
+                            crate::delivery::record_delivered(&mut store, &caption_msg, kind, fallback_title);
                         }
                         if !is_claimed_epoch_active(app, claimed_epoch) {
                             return ScheduleStepOutcome::AccountSwitched;
                         }
-                        let _ = app.emit("core://message-new", &caption_msg);
-                        let _ = app.emit("core://threads-updated", ());
+                        let _ = app.emit(crate::delivery::MESSAGE_NEW, &caption_msg);
+                        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
                     }
                     Err(err) => {
                         eprintln!(
@@ -993,7 +1161,9 @@ async fn process_claimed_schedule(
                     let sess_ingest = sess_arc.clone();
                     let app_ingest = app.clone();
                     let claimed_uid_ingest = claimed_uid.to_string();
+                    let ingest_snapshot = snapshot.clone();
                     tokio::spawn(async move {
+                        let _snapshot = ingest_snapshot;
                         if !check_claimed_account_still_active(
                             &app_ingest,
                             &sess_ingest,
@@ -1021,15 +1191,7 @@ async fn process_claimed_schedule(
                     });
                 }
             }
-            if item.snapshot_attachment && !is_recurring(&item.recurrence) && !att_trimmed.is_empty()
-            {
-                let data_root = app.state::<crate::AppState>().paths.root.clone();
-                let snap_path_owned = att_trimmed.to_string();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
-                });
-            }
+            schedule_snapshot_cleanup(app, updated_sched.as_ref(), claimed_epoch);
             if !is_claimed_epoch_active(app, claimed_epoch) {
                 return ScheduleStepOutcome::AccountSwitched;
             }
@@ -1090,6 +1252,7 @@ async fn process_scheduled_ai_job(
     claimed_epoch: Option<u64>,
     item: ScheduledMessageDto,
 ) -> ScheduleStepOutcome {
+    let snapshot = hold_snapshot(&item).await;
     let state = app.state::<crate::AppState>();
     let cfg = state.ai_config.lock().await.clone();
     let finish_now = now_epoch_ms();
@@ -1339,7 +1502,7 @@ async fn process_scheduled_ai_job(
                         .await
                     }
                 } else if !reply_text.is_empty() {
-                    messaging::send_text(sess_snapshot, &item.thread_id, kind, reply_text).await
+                    crate::delivery::send_plain(sess_snapshot, &item.thread_id, kind, reply_text).await
                 } else {
                     Err(anyhow::anyhow!("Trợ lý AI trả về nội dung trống"))
                 };
@@ -1363,24 +1526,13 @@ async fn process_scheduled_ai_job(
                             if !is_claimed_epoch_active(app, claimed_epoch) {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            let _ = store.upsert_message(&msg);
-                            let preview = format_thread_preview(&msg.text, true, "", false);
-                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                &msg.thread_id,
-                                &preview,
-                                msg.ts,
-                                false,
-                                true,
-                                Some(kind),
-                                fallback_title,
-                                None,
-                            );
+                            crate::delivery::record_delivered(&mut store, &msg, kind, fallback_title);
                         }
                         if !is_claimed_epoch_active(app, claimed_epoch) {
                             return ScheduleStepOutcome::AccountSwitched;
                         }
-                        let _ = app.emit("core://message-new", &msg);
-                        let _ = app.emit("core://threads-updated", ());
+                        let _ = app.emit(crate::delivery::MESSAGE_NEW, &msg);
+                        let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
 
                         if !att_trimmed.is_empty()
                             && msg.msg_type == "chat.file"
@@ -1396,7 +1548,7 @@ async fn process_scheduled_ai_job(
                             {
                                 return ScheduleStepOutcome::AccountSwitched;
                             }
-                            if let Ok(cap_msg) = messaging::send_text(
+                            if let Ok(cap_msg) = crate::delivery::send_plain(
                                 sess_snapshot,
                                 &item.thread_id,
                                 kind,
@@ -1419,25 +1571,13 @@ async fn process_scheduled_ai_job(
                                     if !is_claimed_epoch_active(app, claimed_epoch) {
                                         return ScheduleStepOutcome::AccountSwitched;
                                     }
-                                    let _ = store.upsert_message(&cap_msg);
-                                    let preview =
-                                        format_thread_preview(&cap_msg.text, true, "", false);
-                                    let _ = store.update_thread_preview_with_fallback_kind_and_meta(
-                                        &cap_msg.thread_id,
-                                        &preview,
-                                        cap_msg.ts,
-                                        false,
-                                        true,
-                                        Some(kind),
-                                        fallback_title,
-                                        None,
-                                    );
+                                    crate::delivery::record_delivered(&mut store, &cap_msg, kind, fallback_title);
                                 }
                                 if !is_claimed_epoch_active(app, claimed_epoch) {
                                     return ScheduleStepOutcome::AccountSwitched;
                                 }
-                                let _ = app.emit("core://message-new", &cap_msg);
-                                let _ = app.emit("core://threads-updated", ());
+                                let _ = app.emit(crate::delivery::MESSAGE_NEW, &cap_msg);
+                                let _ = app.emit(crate::delivery::THREADS_UPDATED, ());
                             }
                         }
 
@@ -1489,7 +1629,9 @@ async fn process_scheduled_ai_job(
                                 let mid = msg.msg_id.clone();
                                 let url_opt = msg.attachment_url.clone();
                                 let orig_name = msg.attachment_name.clone().or(Some(effective_name));
+                                let ingest_snapshot = snapshot.clone();
                                 tokio::spawn(async move {
+                                    let _snapshot = ingest_snapshot;
                                     if !check_claimed_account_still_active(
                                         &app_ingest,
                                         &sess_ingest,
@@ -1587,15 +1729,7 @@ async fn process_scheduled_ai_job(
                 return ScheduleStepOutcome::AccountSwitched;
             }
             emit_schedule_updated(app, updated_sched.as_ref());
-            if item.snapshot_attachment && !is_recurring(&item.recurrence) && !att_trimmed.is_empty()
-            {
-                let data_root = state.paths.root.clone();
-                let snap_path_owned = att_trimmed.to_string();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
-                });
-            }
+            schedule_snapshot_cleanup(app, updated_sched.as_ref(), claimed_epoch);
             if !is_claimed_epoch_active(app, claimed_epoch) {
                 return ScheduleStepOutcome::AccountSwitched;
             }
@@ -1831,6 +1965,65 @@ mod tests {
     }
 
     #[test]
+    fn shared_snapshot_survives_staggered_recipients_and_account_switch() {
+        use zalo_core::store::NewScheduledMessageInput;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(format!(
+                "teza-shared-snap-{}-{}", std::process::id(), now_epoch_ms()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let original = root.join("ĐƠN XIN PHÉP.pdf");
+            std::fs::write(&original, b"sample").unwrap();
+            let (snap, _) = create_attachment_snapshot(&root, &original).await.unwrap();
+            let path = snap.to_string_lossy().to_string();
+            let store = Mutex::new(MessageStore::open(&root.join("schedules.db")).unwrap());
+            let now = now_epoch_ms() + 60_000;
+            let make = |id: &str, delay| NewScheduledMessageInput {
+                thread_id: id.into(),
+                thread_title: id.into(),
+                thread_kind: "direct".into(),
+                text: "test".into(),
+                attachment_path: path.clone(),
+                snapshot_attachment: true,
+                send_at_ts: now + delay,
+                batch_id: "shared".into(),
+                ..Default::default()
+            };
+            let second = {
+                let db = store.lock().await;
+                let first = db.create_scheduled_message(&make("a", 0)).unwrap();
+                let second = db.create_scheduled_message(&make("b", 10_000)).unwrap();
+                db.complete_scheduled_message(&first.id, now).unwrap();
+                second
+            };
+            remove_unused_snapshot(&root, &path, &store, || true).await;
+            assert_eq!(std::fs::read(&snap).unwrap(), b"sample");
+            store.lock().await.complete_scheduled_message_with_result(
+                &second.id, now + 10_000, Some("ok"),
+            ).unwrap();
+            remove_unused_snapshot(&root, &path, &store, || false).await;
+            assert!(snap.is_file());
+            {
+                let lease = hold_snapshot(&second).await.unwrap();
+                let ingest = lease.clone();
+                let cleanup = remove_unused_snapshot(&root, &path, &store, || true);
+                tokio::pin!(cleanup);
+                drop(lease);
+                assert!(tokio::time::timeout(Duration::from_millis(10), &mut cleanup).await.is_err());
+                assert!(snap.is_file());
+                drop(ingest);
+                cleanup.await;
+            }
+            assert!(!snap.exists());
+            assert!(original.is_file());
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        });
+    }
+
+    #[test]
     fn weekdays_recurrence_snapshot_lifecycle_and_ai_prompt_builder() {
         assert!(is_recurring("weekdays"));
         assert!(is_recurring("WEEKDAYS"));
@@ -1955,5 +2148,98 @@ mod tests {
             decide_attachment_text_followup(true, false, true, "chat.file"),
             AttachmentTextFollowup::None
         );
+    }
+
+    #[test]
+    fn shared_snapshot_cleanup_deadline_extends_across_staggered_completions() {
+        let base = std::time::Instant::now();
+        let unique = format!(
+            "C:\\TezaTest\\scheduled_snapshots\\snap-grace-{}-{}.pdf",
+            std::process::id(),
+            now_epoch_ms()
+        );
+        let alt_variant = unique.replace('\\', "/").to_lowercase();
+        let key1 = record_snapshot_cleanup_deadline(&unique, base + Duration::from_secs(5));
+        let key2 = record_snapshot_cleanup_deadline(&alt_variant, base + Duration::from_secs(8));
+        if cfg!(windows) {
+            assert_eq!(key1, key2);
+        }
+        // Out-of-order earlier deadline must never shrink an already-extended deadline.
+        record_snapshot_cleanup_deadline(&unique, base + Duration::from_secs(3));
+
+        // First recipient's 5s timer wakes up before final recipient's 8s grace window elapses.
+        assert!(!claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(5)));
+        assert!(!claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(7)));
+        // Once the extended deadline passes, cleanup proceeds and clears the entry.
+        assert!(claim_snapshot_cleanup_if_due(&key1, base + Duration::from_secs(8)));
+        if !cfg!(windows) {
+            assert!(claim_snapshot_cleanup_if_due(&key2, base + Duration::from_secs(8)));
+        }
+    }
+
+    #[test]
+    fn nonblocking_unreferenced_snapshot_cleanup_rechecks_db_after_lease_release() {
+        use zalo_core::store::NewScheduledMessageInput;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(format!(
+                "teza-nonblock-snap-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let orig = root.join("invoice.pdf");
+            std::fs::write(&orig, b"pdf-data").unwrap();
+            let (snap, _) = create_attachment_snapshot(&root, &orig).await.unwrap();
+            let path = snap.to_string_lossy().to_string();
+            let store = Arc::new(Mutex::new(
+                MessageStore::open(&root.join("schedules.db")).unwrap(),
+            ));
+            let now = now_epoch_ms() + 60_000;
+            let make = |tid: &str| NewScheduledMessageInput {
+                thread_id: tid.into(),
+                thread_title: tid.into(),
+                thread_kind: "direct".into(),
+                text: "msg".into(),
+                attachment_path: path.clone(),
+                snapshot_attachment: true,
+                send_at_ts: now,
+                ..Default::default()
+            };
+            let s1 = store.lock().await.create_scheduled_message(&make("u1")).unwrap();
+            let lease = hold_snapshot(&s1).await.unwrap();
+            store.lock().await.delete_scheduled_message(&s1.id).unwrap();
+
+            // Must return immediately without blocking on the active ingest lease.
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                remove_attachment_snapshot_if_unreferenced(&root, &path, &store),
+            )
+            .await
+            .expect("cleanup must not block caller while ingest lease is held");
+            assert!(snap.is_file());
+
+            // A new schedule referencing the same snapshot is inserted before the lease drops.
+            let s2 = store.lock().await.create_scheduled_message(&make("u2")).unwrap();
+            drop(lease);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                snap.is_file(),
+                "re-check after write_owned() must preserve snapshot referenced by s2"
+            );
+
+            // Deleting s2 with no active lease removes the managed snapshot immediately.
+            store.lock().await.delete_scheduled_message(&s2.id).unwrap();
+            remove_attachment_snapshot_if_unreferenced(&root, &path, &store).await;
+            assert!(!snap.exists());
+            assert!(orig.is_file());
+
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        });
     }
 }

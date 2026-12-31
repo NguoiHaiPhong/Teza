@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import { bridge, isTauri } from "../bridge.ts";
+import { getCachedMediaProtocolToken, loadMediaProtocolToken } from "./mediaProtocolToken.ts";
+
+export { getCachedMediaProtocolToken };
 
 let relayMediaEnabled = false;
 const listeners = new Set<(v: boolean) => void>();
@@ -10,9 +13,6 @@ export const TRAY_TRIM_MEDIA_CACHE_BYTES = 64 * 1024 * 1024;
 const resolvedCache = new Map<string, string>();
 let resolvedCacheBytes = 0;
 const inFlight = new Map<string, Promise<string>>();
-let mediaProtocolToken: string | null = null;
-let mediaProtocolTokenPromise: Promise<string | null> | null = null;
-
 function estimateDataUrlBytes(dataUrl: string): number {
   return dataUrl.length * 2;
 }
@@ -197,37 +197,9 @@ function isWindowsPlatform(platformOverride?: string): boolean {
   return false;
 }
 
-export function getCachedMediaProtocolToken(): string | null {
-  return mediaProtocolToken;
-}
-
 export async function getMediaProtocolToken(): Promise<string | null> {
   if (!isTauri()) return null;
-  if (mediaProtocolToken) return mediaProtocolToken;
-  if (mediaProtocolTokenPromise) return mediaProtocolTokenPromise;
-
-  const pending = bridge
-    .mediaGetProtocolToken()
-    .then((token) => {
-      const trimmed = typeof token === "string" ? token.trim() : "";
-      if (trimmed) {
-        mediaProtocolToken = trimmed;
-        return trimmed;
-      }
-      mediaProtocolTokenPromise = null;
-      return null;
-    })
-    .catch((err) => {
-      console.warn(
-        "[Teza media] Failed to fetch media protocol token:",
-        err instanceof Error ? err.message : String(err),
-      );
-      mediaProtocolTokenPromise = null;
-      return null;
-    });
-
-  mediaProtocolTokenPromise = pending;
-  return pending;
+  return loadMediaProtocolToken(() => bridge.mediaGetProtocolToken());
 }
 
 export function buildTezaMediaUrl(
