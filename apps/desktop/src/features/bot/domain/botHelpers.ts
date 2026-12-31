@@ -104,3 +104,33 @@ export function botCanApprove(
   return Boolean(status && owner && status.enabled && !status.emergencyStopped &&
     status.profileKey === owner.key && owner.signedIn && (owner.active || owner.connected));
 }
+
+export function pageWindow<T>(rows: readonly T[], requested: number) {
+  const size = 60;
+  const pages = Math.max(1, Math.ceil(rows.length / size));
+  const page = Math.max(0, Math.min(requested, pages - 1));
+  return { page, pages, items: rows.slice(page * size, (page + 1) * size) };
+}
+
+export function matchedMemory(
+  contacts: readonly string[],
+  topics: readonly string[],
+  threads: readonly {id: string; kind: string}[],
+) {
+  const direct = new Set(threads.filter(t => t.kind === "direct").map(t => t.id));
+  const any = new Set(threads.map(t => t.id));
+  return {
+    contacts: contacts.filter(id => direct.has(id)).length,
+    topics: topics.filter(id => any.has(id)).length,
+  };
+}
+
+type BotAiSelection = { profileKey: string; aiSourceKey?: string };
+
+export function botAiOwner(selection: BotAiSelection) {
+  return selection.aiSourceKey || selection.profileKey;
+}
+
+export function sameBotService(selection: BotAiSelection, service: { profileKey: string; sourceKey: string }) {
+  return !!selection.profileKey && selection.profileKey === service.profileKey && botAiOwner(selection) === service.sourceKey;
+}

@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import {
   botActionMeta,
   botCanApprove,
+  botAiOwner,
+  sameBotService,
+  matchedMemory,
+  pageWindow,
   filterContactMemories,
   filterTopicMemories,
   formatMinutesLeft,
@@ -72,4 +76,29 @@ test("approval requires the assigned connected profile and a running bot", () =>
   assert.ok(!botCanApprove({...cfg, emergencyStopped: true}, owner));
   assert.ok(!botCanApprove(cfg, {...owner, connected: false}));
   assert.ok(!botCanApprove({...cfg, enabled: false}, owner));
+});
+
+test("thread and source pages expose the whole roster and clamp after filtering", () => {
+  const rows = Array.from({length: 737}, (_, i) => i);
+  const pages = pageWindow(rows, 0).pages;
+  assert.deepEqual(Array.from({length: pages}, (_, i) => pageWindow(rows,i).items).flat(),rows);
+  assert.deepEqual(pageWindow([1],12).items,[1]);
+  assert.deepEqual(pageWindow([],0).items,[]);
+});
+
+test("memory coverage uses exact IDs, and group IDs cannot count as DM contacts", () => {
+  assert.deepEqual(matchedMemory(["x","y","z"], ["x","other"], [
+    {id:"x",kind:"group"}, {id:"y",kind:"direct"}
+  ]), {contacts:1, topics:1});
+});
+
+test("AI source is explicit and status from an earlier owner or provider is ignored", () => {
+  const shared = { profileKey: "B", aiSourceKey: "A" };
+  const status = { profileKey: "B", sourceKey: "A" };
+  assert.equal(botAiOwner({ profileKey: "B" }), "B");
+  assert.equal(botAiOwner(shared), "A");
+  assert.ok(sameBotService(shared, status));
+  assert.ok(!sameBotService({ ...shared, profileKey: "C" }, status));
+  assert.ok(!sameBotService({ ...shared, aiSourceKey: "" }, status));
+  assert.ok(!sameBotService({ profileKey: "" }, { profileKey: "", sourceKey: "" }));
 });
