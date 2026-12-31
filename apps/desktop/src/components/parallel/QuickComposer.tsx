@@ -219,7 +219,7 @@ export function QuickComposer({
             </span>
             <button type="button" disabled={busy} onClick={confirmFiles} data-testid="quick-confirm-files"
               className="shrink-0 rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50"
-              style={{ background: "var(--accent)", color: "white" }}>
+              style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}>
               {t("parallelConfirmFiles")} ({staged.length})
             </button>
           </div>
