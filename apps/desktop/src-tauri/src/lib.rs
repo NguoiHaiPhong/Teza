@@ -815,6 +815,7 @@ pub fn run() {
                 return Ok(());
             }
             app.state::<background::Workers>().start(app.handle(), &app.state::<profiles::Profiles>());
+            bot::preflight::restore(app.handle());
             {
                 use tauri::Listener;
                 let app_bot = app.handle().clone();

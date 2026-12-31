@@ -339,8 +339,10 @@ impl Profiles {
 
     /// Resolve a registered, signed-in profile for Bot AI. Never accept a path from IPC.
     pub(crate) fn bot_ai_root(&self, key: &str) -> Result<PathBuf, String> {
-        let available = valid_key(key) && self.index.lock().map_err(|_| BAD)?.slots.iter()
-            .any(|slot| slot.key == key && !slot.uid.is_empty());
+        let available = valid_key(key)
+            && self.index.lock().map_err(|_| BAD)?.slots.iter().any(|slot| {
+                slot.key == key && (!slot.uid.is_empty() || self.is_current(key))
+            });
         if !available {
             return Err("Tài khoản không còn trong danh sách. Hãy chọn lại.".into());
         }
