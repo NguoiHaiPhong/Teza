@@ -2103,10 +2103,32 @@ pub fn parse_gif_response_items(dec: &Value, category: &str) -> Vec<GifItem> {
     out
 }
 
-async fn fetch_gif_suggest(session: &Session, keyword: &str, category: &str) -> Vec<GifItem> {
+fn checked_gif_suggestions(dec: &Value, category: &str) -> Result<Vec<GifItem>> {
+    if dec.get("error_code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+        anyhow::bail!("GIF_UNAVAILABLE");
+    }
+    let data = match dec.get("data") {
+        Some(Value::String(raw)) => {
+            serde_json::from_str::<Value>(raw).map_err(|_| anyhow::anyhow!("GIF_UNAVAILABLE"))?
+        }
+        Some(data) => data.clone(),
+        None if dec.get("error_code").is_none() => dec.clone(),
+        None => anyhow::bail!("GIF_UNAVAILABLE"),
+    };
+    if !data.is_object() {
+        anyhow::bail!("GIF_UNAVAILABLE");
+    }
+    Ok(parse_gif_response_items(&data, category))
+}
+
+async fn fetch_gif_suggest(
+    session: &Session,
+    keyword: &str,
+    category: &str,
+) -> Result<Vec<GifItem>> {
     let base = session.domains.sticker.trim_end_matches('/');
     if base.is_empty() {
-        return Vec::new();
+        anyhow::bail!("GIF_UNAVAILABLE");
     }
     let body = obj(&[
         ("keyword", json!(keyword)),
@@ -2114,20 +2136,30 @@ async fn fetch_gif_suggest(session: &Session, keyword: &str, category: &str) -> 
         ("guggy", json!(1)),
         ("imei", json!(session.imei)),
     ]);
-    let Ok(params) = session.encoded_params(&body) else {
-        return Vec::new();
-    };
+    let params = session
+        .encoded_params(&body)
+        .map_err(|_| anyhow::anyhow!("GIF_UNAVAILABLE"))?;
     let url = format!(
         "{base}/api/message/sticker/suggest/stickers?{}&params={params}",
         session.common_params()
     );
-    let Ok(Ok(raw)) =
-        tokio::time::timeout(std::time::Duration::from_secs(4), session.get_json(&url)).await
-    else {
-        return Vec::new();
-    };
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    parse_gif_response_items(&dec, category)
+    let raw = tokio::time::timeout(Duration::from_secs(4), session.get_json(&url))
+        .await
+        .map_err(|_| anyhow::anyhow!("GIF_TIMEOUT"))?
+        .map_err(|_| anyhow::anyhow!("GIF_UNAVAILABLE"))?;
+    let dec = session
+        .maybe_decrypt_strict(raw, Some(session.session_key_bytes()))
+        .map_err(|_| anyhow::anyhow!("GIF_UNAVAILABLE"))?;
+    checked_gif_suggestions(&dec, category)
+}
+
+fn gifs_or_error(items: Vec<GifItem>, failure: Option<anyhow::Error>) -> Result<Vec<GifItem>> {
+    if items.is_empty() {
+        if let Some(err) = failure {
+            return Err(err);
+        }
+    }
+    Ok(items)
 }
 
 pub async fn list_gifs(session: &Session, recent: Vec<GifItem>) -> Result<Vec<GifItem>> {
@@ -2149,6 +2181,7 @@ pub async fn list_gifs(session: &Session, recent: Vec<GifItem>) -> Result<Vec<Gi
         }
     }
 
+    let mut failure = None;
     if session.is_authenticated() {
         let keywords = ["haha", "love", "ok", "hi", "thanks", "cute", "cry"];
         let mut set = tokio::task::JoinSet::new();
@@ -2158,18 +2191,22 @@ pub async fn list_gifs(session: &Session, recent: Vec<GifItem>) -> Result<Vec<Gi
             set.spawn(async move { fetch_gif_suggest(&sess_c, &kw_s, "Gợi ý").await });
         }
         while let Some(res) = set.join_next().await {
-            if let Ok(items) = res {
-                for g in items {
-                    let key = g.url.to_ascii_lowercase();
-                    if seen.insert(key) {
-                        out.push(g);
+            match res.unwrap_or_else(|_| Err(anyhow::anyhow!("GIF_UNAVAILABLE"))) {
+                Ok(items) => {
+                    for g in items {
+                        let key = g.url.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            out.push(g);
+                        }
                     }
                 }
+                Err(err) => failure = Some(err),
             }
         }
+    } else {
+        failure = Some(anyhow::anyhow!("GIF_UNAVAILABLE"));
     }
-
-    Ok(out)
+    gifs_or_error(out, failure)
 }
 
 pub async fn search_gifs(
@@ -2197,32 +2234,35 @@ pub async fn search_gifs(
     }
 
     if !session.is_authenticated() {
-        return Ok(out);
+        return gifs_or_error(out, Some(anyhow::anyhow!("GIF_UNAVAILABLE")));
     }
 
-    let primary = fetch_gif_suggest(session, trimmed, "Tìm kiếm").await;
-    for g in primary {
-        let key = g.url.to_ascii_lowercase();
-        if seen.insert(key) {
-            out.push(g);
-        }
-    }
-    if out.is_empty() {
-        for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-            let items = fetch_gif_suggest(session, &fallback, "Tìm kiếm").await;
-            for g in items {
-                let key = g.url.to_ascii_lowercase();
-                if seen.insert(key) {
-                    out.push(g);
+    let mut failure = None;
+    let keywords = std::iter::once(trimmed.to_string()).chain(
+        canonical_sticker_fallback_keywords(trimmed)
+            .into_iter()
+            .filter(|kw| !kw.eq_ignore_ascii_case(trimmed))
+            .take(2),
+    );
+    for keyword in keywords {
+        match fetch_gif_suggest(session, &keyword, "Tìm kiếm").await {
+            Ok(items) => {
+                for g in items {
+                    if seen.insert(g.url.to_ascii_lowercase()) {
+                        out.push(g);
+                    }
                 }
             }
-            if !out.is_empty() {
+            Err(err) => {
+                failure = Some(err);
                 break;
             }
         }
+        if !out.is_empty() {
+            break;
+        }
     }
-
-    Ok(out)
+    gifs_or_error(out, failure)
 }
 
 pub const MAX_REMOTE_GIF_BYTES: usize = 15 * 1024 * 1024;
@@ -9930,6 +9970,23 @@ mod tests {
                 "https://tt-files-wpa.api.zaloapp.com".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn gif_response_distinguishes_empty_suggestions_from_rejected_and_malformed_data() {
+        let ok = json!({"error_code":0,"data":{"sugg_gif":null,"sugg_guggy":null,"sugg_sticker":[{"type":1}]}});
+        assert!(checked_gif_suggestions(&ok, "").unwrap().is_empty());
+        for bad in [json!({"error_code": -1, "data": {}}), json!({"data":"invalid"}), json!({"error_code":0})] {
+            assert_eq!(checked_gif_suggestions(&bad, "").unwrap_err().to_string(), "GIF_UNAVAILABLE");
+        }
+    }
+
+    #[test]
+    fn gif_timeout_preserves_local_matches_and_only_fails_if_empty() {
+        let items = parse_gif_response_items(&json!({"gifs":[{"url":"https://media.tenor.com/a.gif"}]}), "recent");
+        assert_eq!(gifs_or_error(items, Some(anyhow::anyhow!("GIF_TIMEOUT"))).unwrap().len(), 1);
+        assert_eq!(gifs_or_error(vec![], Some(anyhow::anyhow!("GIF_TIMEOUT"))).unwrap_err().to_string(), "GIF_TIMEOUT");
+        assert!(gifs_or_error(vec![], None).unwrap().is_empty());
     }
 
     #[test]
