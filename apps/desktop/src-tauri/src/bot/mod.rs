@@ -67,6 +67,13 @@ impl BotManager {
         }
     }
 
+    pub(crate) async fn require_memory_owner(&self, expected: &str) -> Result<(), String> {
+        if expected.is_empty() || self.config.lock().await.profile_key != expected {
+            return Err("Tài khoản Bot đã thay đổi. Hãy mở lại bộ nhớ.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn permit(&self, ticket: u64, slot: &str) -> Option<tokio::sync::RwLockReadGuard<'_, u64>> {
         let generation = self.generation.read().await;
         let cfg = self.config.lock().await;
@@ -169,6 +176,9 @@ mod lifecycle_tests {
             cfg.profile_key = "B".into();
             let saved = manager.replace_config(&dir, cfg.clone(), false).await.unwrap();
             assert!(!saved.enabled);
+            assert!(manager.require_memory_owner("A").await.is_err());
+            assert!(manager.require_memory_owner("").await.is_err());
+            assert!(manager.require_memory_owner("B").await.is_ok());
             assert!(manager.permit(0, "A").await.is_none());
             assert!(manager.guard.lock().await.paused_threads(1).is_empty());
             assert!(manager.seen_thread_ts.lock().await.is_empty());

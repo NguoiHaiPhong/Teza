@@ -33,6 +33,7 @@ export function BotMemoryTab({
   const [seedFilter, setSeedFilter] = useState("");
   const [importDir, setImportDir] = useState(false);
   const [preview, setPreview] = useState<BotSeedPreview | null>(null);
+  const [memoryError, setMemoryError] = useState("");
   const [seedError, setSeedError] = useState("");
   const [styleIds, setStyleIds] = useState<Set<string>>(new Set());
   const [topicIds, setTopicIds] = useState<Set<string>>(new Set());
@@ -46,9 +47,22 @@ export function BotMemoryTab({
   async function reloadMemory() {
     if (!botIpc.available()) return;
     try {
-      setMemory(await botIpc.listMemory());
-    } catch {
-      // ignore
+      if (profileKey) setMemory(await botIpc.listMemory(profileKey));
+    } catch (error) {
+      setMemoryError(String(error));
+    }
+  }
+
+  async function saveEdit(write: () => Promise<unknown>, close?: () => void) {
+    setMemoryError("");
+    try {
+      await write();
+      close?.();
+      resetPreview();
+      await reloadMemory();
+      onMemoryChanged();
+    } catch (error) {
+      setMemoryError(String(error));
     }
   }
 
@@ -147,6 +161,7 @@ export function BotMemoryTab({
 
   return (
     <div className="space-y-4">
+      {memoryError && <p role="alert" className="text-xs text-red-500">{memoryError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5 text-xs">
           {[
@@ -250,12 +265,7 @@ export function BotMemoryTab({
                         <button type="button" onClick={() => setEditingContact(null)} className="rounded-lg px-3 py-1">Hủy</button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.upsertContactMemory(editingContact);
-                            setEditingContact(null);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
+                          onClick={() => void saveEdit(() => botIpc.upsertContactMemory(profileKey, editingContact), () => setEditingContact(null))}
                           className="rounded-lg px-3 py-1 font-semibold"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >
@@ -288,11 +298,7 @@ export function BotMemoryTab({
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.deleteContactMemory(c.senderId);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
+                          onClick={() => void saveEdit(() => botIpc.deleteContactMemory(profileKey, c.senderId))}
                           className="hover-menu rounded-lg p-1.5"
                           style={{ color: "var(--danger-text)" }}
                         >
@@ -341,12 +347,7 @@ export function BotMemoryTab({
                         <button type="button" onClick={() => setEditingTopic(null)} className="rounded-lg px-3 py-1">Hủy</button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.upsertTopicMemory(editingTopic);
-                            setEditingTopic(null);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
+                          onClick={() => void saveEdit(() => botIpc.upsertTopicMemory(profileKey, editingTopic), () => setEditingTopic(null))}
                           className="rounded-lg px-3 py-1 font-semibold"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >
@@ -373,11 +374,7 @@ export function BotMemoryTab({
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await botIpc.deleteTopicMemory(tp.threadId);
-                            await reloadMemory();
-                            onMemoryChanged();
-                          }}
+                          onClick={() => void saveEdit(() => botIpc.deleteTopicMemory(profileKey, tp.threadId))}
                           className="hover-menu rounded-lg p-1.5"
                           style={{ color: "var(--danger-text)" }}
                         >

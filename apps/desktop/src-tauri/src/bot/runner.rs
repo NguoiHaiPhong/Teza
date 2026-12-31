@@ -287,8 +287,8 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
     }).collect();
 
-    // Update heuristic contact style passively on every accepted incoming batch.
-    {
+    // Never learn a private contact profile from a group turn.
+    if kind != "group" {
         let mut mem = mgr.memory.lock().await;
         let texts: Vec<String> = new_incoming
             .iter()
@@ -362,20 +362,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     let memory_ctx = {
         let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
         let mem = mgr.memory.lock().await;
-        let sender_ids: Vec<String> = msgs
-            .iter()
-            .rev()
-            .take(12)
-            .filter(|m| !m.outgoing)
-            .map(|m| {
-                if !m.sender_id.trim().is_empty() {
-                    m.sender_id.clone()
-                } else {
-                    thread_id.clone()
-                }
-            })
-            .collect();
-        build_memory_context(&mem, &thread_id, &sender_ids)
+        build_memory_context(&mem, &thread_id, std::slice::from_ref(&sender_id), kind == "group")
     };
 
     let mut prompt = String::new();
@@ -479,6 +466,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     if parsed.action == "react" && !role.allow_reactions {
         parsed = Default::default();
     }
+    if kind == "group" { parsed.style_note = None; }
     if parsed.style_note.is_some() || parsed.topic_note.is_some() {
         let mut mem = mgr.memory.lock().await;
         if parsed.style_note.is_some() {

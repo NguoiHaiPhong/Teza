@@ -197,13 +197,18 @@ pub(crate) async fn run_simulation(
     req: BotSimulateRequest,
 ) -> Result<BotSimulateResult, String> {
     let started = Instant::now();
+    let lease = mgr.generation.read().await;
+    let generation = *lease;
     let cfg = mgr.config.lock().await.clone();
     let role = select_role(&cfg, &req.role_id).clone();
-    let mem = mgr.memory.lock().await.clone();
 
     let tid = req.thread_id.as_deref().unwrap_or("__sim__");
     let sid = req.sender_id.as_deref().unwrap_or("__sim_sender__");
-    let memory_ctx = build_memory_context(&mem, tid, &[sid.to_string()]);
+    let memory_ctx = {
+        let mem = mgr.memory.lock().await;
+        build_memory_context(&mem, tid, &[sid.to_string()], req.is_group)
+    };
+    drop(lease);
     let memory_used = !memory_ctx.is_empty();
 
     let allow_web = cfg.web_search_enabled && role.allow_web_search
@@ -275,6 +280,9 @@ pub(crate) async fn run_simulation(
     } else {
         cfg.smart_model.as_str()
     };
+    if *mgr.generation.read().await != generation {
+        return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
+    }
     let cancel = AiCancelToken::new();
     let (raw_text, model_used) = invoke_sandboxed_ai(
         state,
@@ -287,6 +295,9 @@ pub(crate) async fn run_simulation(
     )
     .await?;
 
+    if *mgr.generation.read().await != generation {
+        return Err("Cấu hình đã thay đổi. Hãy thử lại.".into());
+    }
     let decision = parse_bot_decision(&raw_text);
     Ok(BotSimulateResult {
         action: decision.action,

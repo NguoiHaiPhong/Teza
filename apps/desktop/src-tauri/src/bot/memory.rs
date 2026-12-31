@@ -24,7 +24,11 @@ pub(crate) fn build_memory_context(
     store: &BotMemoryStore,
     thread_id: &str,
     sender_ids: &[String],
+    is_group: bool,
 ) -> String {
+    // Group prompts are scoped exclusively to the group's topic. Personal notes,
+    // nicknames and style fields can contain private details from direct chats.
+    let sender_ids = if is_group { &[][..] } else { sender_ids };
     let mut sections = Vec::new();
 
     let mut seen = HashSet::new();
@@ -462,6 +466,7 @@ mod tests {
                 sender_id: "u1".into(),
                 display_name: "Phong".into(),
                 alias: "Phong IT".into(),
+                notes: "private note".into(),
                 addressing_style: "Anh / Em".into(),
                 tone: "ngắn gọn, thân thiện".into(),
                 ..Default::default()
@@ -486,8 +491,11 @@ mod tests {
             },
         );
 
-        let ctx = build_memory_context(&store, "group_public", &["u1".into()]);
-        assert!(ctx.contains("Phong IT"));
+        let direct = build_memory_context(&store, "u1", &["u1".into()], false);
+        assert!(direct.contains("Phong IT") && direct.contains("private note"));
+        let ctx = build_memory_context(&store, "group_public", &["u1".into()], true);
+        assert!(!ctx.contains("Phong IT"));
+        assert!(!ctx.contains("private note"));
         assert!(ctx.contains("Hỗ trợ đơn hàng mới"));
         assert!(!ctx.contains("Lương tháng 12 bí mật"));
     }
