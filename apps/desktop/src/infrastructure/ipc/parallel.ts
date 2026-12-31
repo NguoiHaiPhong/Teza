@@ -150,6 +150,14 @@ export const parallelIpc = {
     });
     return res?.items ?? [];
   },
+  async klipyGifs({ key, epoch }: Route, keyword: string, locale: string): Promise<GifItem[]> {
+    if (!isTauri()) return [];
+    const res = await invoke<{ items: GifItem[] }>("parallel_query", {
+      key,
+      query: { kind: "klipyGifs", epoch, keyword: keyword.trim(), locale },
+    });
+    return res.items;
+  },
   async sendGif({ key, epoch, thread }: Route, item: GifItem): Promise<void> {
     if (!isTauri()) return;
     await invoke("parallel_query", {

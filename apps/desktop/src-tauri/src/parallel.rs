@@ -127,6 +127,11 @@ pub(crate) enum Query {
         #[serde(default)]
         keyword: String,
     },
+    KlipyGifs {
+        epoch: u64,
+        keyword: String,
+        locale: String,
+    },
     SendGif {
         epoch: u64,
         thread: String,
@@ -701,6 +706,37 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             let mut items = chat::gifs_search(app.state(), keyword.trim().to_owned()).await?;
             items.truncate(36);
             json!({"items": items})
+        }
+        Query::KlipyGifs { epoch, keyword, locale } => {
+            require_epoch(current, epoch)?;
+            check_headless_unlocked(app)?;
+            let locale = match locale.as_str() {
+                "kr" => "kr",
+                "us" => "us",
+                _ => "vn",
+            };
+            // Only an explicit source selection uses the owning profile's KLIPY configuration.
+            let request = crate::commands::media_library::klipy_browse(
+                app.state(), Some("gif".into()), Some(keyword.trim().to_owned()),
+                Some(locale.into()), Some(1), Some(24),
+            );
+            let items = tokio::time::timeout(Duration::from_secs(8), request)
+                .await
+                .map_err(|_| "GIF_TIMEOUT")?
+                .map_err(|e| if e == "KLIPY_NOT_CONFIGURED" { "KLIPY_NOT_CONFIGURED" } else { "GIF_UNAVAILABLE" })?;
+            check_headless_unlocked(app)?;
+            require_epoch(s.account.current_epoch(), epoch)?;
+            let items: Vec<_> = items.into_iter().map(|item| zalo_core::chat::messaging::GifItem {
+                id: item.id,
+                preview_url: if item.preview_url.is_empty() { item.url.clone() } else { item.preview_url },
+                url: item.url,
+                title: if item.title.is_empty() { item.slug } else { item.title },
+                width: item.width,
+                height: item.height,
+                category: "KLIPY".into(),
+                source: "klipy".into(),
+            }).collect();
+            json!({"items":items})
         }
         Query::SendGif {
             epoch,
