@@ -384,8 +384,11 @@ export function BotStudio({
                     activity={status.recentActivity}
                     onOpenThread={onOpenThread}
                     onApproveDraft={async (id, text) => {
-                      await botIpc.approveDraft(id, text);
-                      await reload(true);
+                      try {
+                        await botIpc.approveDraft(id, text);
+                      } finally {
+                        await reload(true);
+                      }
                     }}
                     onDismissDraft={async (id) => {
                       await botIpc.dismissDraft(id);

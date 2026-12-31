@@ -10,6 +10,7 @@ export interface ProfileRow {
   label: string;
   includeInMerged: boolean;
   active: boolean;
+  coordinator?: boolean;
   home: boolean;
   signedIn: boolean;
   background: boolean;
@@ -25,7 +26,35 @@ export interface SharedUiPrefs {
   lang?: "vi" | "en" | "ko";
 }
 
+export interface WorkspaceBotBadge {
+  botEnabled: boolean;
+  emergencyStopped: boolean;
+  profileKey: string;
+  pendingDrafts: number;
+  openHandoffs: number;
+  totalAttention: number;
+}
+
+export interface WorkspaceChrome {
+  unreadByKey: Record<string, number>;
+  bot: WorkspaceBotBadge;
+}
+
+export type WorkspaceRoute =
+  | { kind: "account"; key: string; target?: { thread: string; epoch: number } }
+  | { kind: "bot"; tab?: "overview" | "roles" | "memory" | "queue" }
+  | { kind: "unified" | "manage" | "add" };
+
 export const profilesIpc = {
+  openWorkspace: (route: WorkspaceRoute) => invoke<void>("profile_workspace_open", { route }),
+  syncWorkspaceChrome: (chrome: WorkspaceChrome) =>
+    invoke<void>("profile_workspace_sync_chrome", { chrome }),
+  getWorkspaceChrome: () => invoke<WorkspaceChrome | null>("profile_workspace_chrome"),
+  onWorkspaceChrome: (fn: (chrome: WorkspaceChrome) => void) =>
+    listen<WorkspaceChrome>("teza://workspace-chrome", event => fn(event.payload)),
+  onWorkspaceThread: (fn: () => void) => listen("teza://workspace-thread", fn),
+  onWorkspaceReturn: (fn: (route: WorkspaceRoute) => void) =>
+    listen<WorkspaceRoute>("teza://workspace-return", event => fn(event.payload)),
   available: isTauri,
   list: async (): Promise<ProfileRow[]> => isTauri() ? invoke("profiles_list") : [
     { key: "home", uid: "10001", name: "Teza", avatar: "", label: "Chính", includeInMerged: true, active: true, home: true, signedIn: true, background: false, connected: false, notice: 0 },

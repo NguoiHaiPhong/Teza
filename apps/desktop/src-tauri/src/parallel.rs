@@ -41,6 +41,16 @@ type Reply = Result<Value, String>;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Query {
+    Present {
+        bounds: Option<crate::account_window::Frame>,
+        target: Option<crate::account_window::Destination>,
+        #[serde(default)]
+        chrome: Option<crate::account_window::WorkspaceChrome>,
+    },
+    Chrome {
+        chrome: crate::account_window::WorkspaceChrome,
+    },
+    Conceal,
     List,
     Resolve {
         thread: String,
@@ -216,7 +226,10 @@ pub fn serve(app: AppHandle) {
             let sem = permits.clone();
             tauri::async_runtime::spawn(async move {
                 let permit = sem.try_acquire_owned();
-                let reply = if permit.is_ok() {
+                // A busy profile must still be able to hide or refresh chrome badges on a tab switch.
+                let reply = if permit.is_ok()
+                    || matches!(query, Query::Conceal | Query::Chrome { .. })
+                {
                     execute(&handle, query).await
                 } else {
                     Err("PROFILE_BUSY".into())
@@ -283,7 +296,7 @@ pub(crate) fn check_headless_unlocked(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
+pub(crate) async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
     let s = app.state::<AppState>();
     chat::ensure_not_passcode_locked(&s.passcode_locked).map_err(|_| LOCKED)?;
     // An inactive passcode-protected profile needs its own unlock screen.
@@ -296,9 +309,34 @@ async fn session_epoch(app: &AppHandle) -> Result<u64, String> {
 }
 
 async fn execute(app: &AppHandle, query: Query) -> Reply {
+    // Hiding and badge sync must work even if the worker was locked while visible.
+    match query {
+        Query::Conceal => {
+            crate::account_window::conceal(app)?;
+            return Ok(Value::Null);
+        }
+        Query::Chrome { chrome } => {
+            crate::account_window::update_chrome(app, chrome)?;
+            return Ok(Value::Null);
+        }
+        _ => {}
+    }
     let current = session_epoch(app).await?;
     let s = app.state::<AppState>();
     let result = match query {
+        Query::Conceal | Query::Chrome { .. } => unreachable!(),
+        Query::Present {
+            bounds,
+            target,
+            chrome,
+        } => {
+            if let Some(dest) = &target {
+                require_epoch(current, dest.epoch)?;
+                check_thread(&s, &dest.thread).await?;
+            }
+            crate::account_window::present(app, bounds, target, chrome)?;
+            Value::Null
+        }
         Query::Resolve { thread } => {
             check_thread(&s, &thread).await?;
             json!({"thread":thread,"epoch":current})
@@ -454,24 +492,30 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
             };
             check_thread(&s, &thread).await?;
             let mut messages = messages;
+            let mut sources = HashMap::new();
             // A quoted message can be outside the page currently loaded.
             if messages.iter().any(|m| m.quote.is_some()) {
                 let reader = s.store_reader.read().await.clone();
                 let tid = thread.clone();
-                messages = tokio::task::spawn_blocking(move || {
+                (messages, sources) = tokio::task::spawn_blocking(move || {
                     for message in &mut messages {
                         if let Some(q) = &message.quote {
-                            if reader
-                                .get_message(&tid, &q.msg_id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|m| m.is_recalled)
-                            {
-                                message.quote = None;
+                            match reader.get_message(&tid, &q.msg_id) {
+                                Ok(Some(m)) if !m.is_recalled => {
+                                    // Reuse the existing local lookup for off-page quotes.
+                                    // Do not include attachment data or nested quotations.
+                                    sources.insert(q.msg_id.clone(), json!({
+                                        "senderId": m.sender_id, "sender": m.sender_name,
+                                        "outgoing": m.is_outgoing, "type": m.msg_type,
+                                        "text": m.text.chars().take(160).collect::<String>(),
+                                    }));
+                                }
+                                Ok(None) => {}
+                                _ => message.quote = None,
                             }
                         }
                     }
-                    messages
+                    (messages, sources)
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -496,6 +540,7 @@ async fn execute(app: &AppHandle, query: Query) -> Reply {
                                 "sender": q.sender_name,
                                 "text": text,
                                 "thumb": q.thumb_url,
+                                "source": sources.get(&q.msg_id),
                             })
                         })
                     };
@@ -645,7 +690,12 @@ pub(crate) async fn query_profile_internal(app: &AppHandle, key: &str, query: Qu
 
 #[tauri::command]
 pub(crate) async fn parallel_query(window: WebviewWindow, key: String, mut query: Query) -> Reply {
-    if window.label() != "main" {
+    if window.label() != "main"
+        || matches!(
+            query,
+            Query::Present { .. } | Query::Conceal | Query::Chrome { .. }
+        )
+    {
         return Err(LOCKED.into());
     }
     let app = window.app_handle();

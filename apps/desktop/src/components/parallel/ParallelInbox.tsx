@@ -18,6 +18,7 @@ import { profilesIpc } from "../../infrastructure/ipc/profiles";
 import type { ProfilesStoreState } from "./useProfiles";
 import { AccountDashboard } from "./AccountDashboard";
 import { ParallelThreadList } from "./ParallelThreadList";
+import { openInbox } from "./launcher";
 import { QuickChat } from "./QuickChat";
 import { BotStudio } from "../../features/bot";
 
@@ -290,10 +291,14 @@ export function ParallelInbox({
         return;
       }
       const snap = snapshots[profileKey];
+      if (snap && profiles?.some(p => p.coordinator)) {
+        openInbox({ key: profileKey, epoch: snap.epoch, thread: threadId });
+        return;
+      }
       select(profileKey);
       choose({ key: profileKey, epoch: snap?.epoch ?? 0, thread: threadId });
     },
-    [activeKey, onOpenMainThread, snapshots],
+    [activeKey, onOpenMainThread, profiles, snapshots],
   );
 
   return (
@@ -325,7 +330,8 @@ export function ParallelInbox({
           onReorder={(orderedKeys) => void handleReorder(orderedKeys)}
           onOpenChat={(key) => {
             if (profiles?.some((p) => p.key === key)) {
-              select(key);
+              if (key === activeKey) close();
+              else openInbox({ key });
             }
           }}
           onBackToInbox={() => {

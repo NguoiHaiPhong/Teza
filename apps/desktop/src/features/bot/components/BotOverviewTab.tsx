@@ -620,7 +620,7 @@ export function BotOverviewTab({
             <ShieldCheck size={14} style={{ color: "#22c55e" }} />
             <span>Hạn mức gửi & Quyền tra cứu</span>
             <span className="rounded-full px-2 py-0.5 text-[10.5px] font-normal normal-case" style={{ background: "var(--bg-sidebar)" }}>
-              Gom {config.debounceSecs}s · Tạm nghỉ {config.humanTakeoverMins}p · {config.maxRepliesPerHourPerThread} tin/giờ · Web: {config.webSearchEnabled ? "Bật" : "Tắt"}
+              Gom {config.debounceSecs}s · Tạm nghỉ {config.humanTakeoverMins}p · {config.maxRepliesPerHourPerThread} lượt/giờ · Web: {config.webSearchEnabled ? "Bật" : "Tắt"}
             </span>
           </span>
           {limitsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
@@ -674,7 +674,7 @@ export function BotOverviewTab({
               </label>
 
               <label className="space-y-1">
-                <span style={{ color: "var(--text-secondary)" }}>Giới hạn tin/giờ mỗi nhóm</span>
+                <span style={{ color: "var(--text-secondary)" }} title={`Một câu trả lời tách thành nhiều tin vẫn tính một lượt. Tổng giới hạn của Bot là ${config.maxRepliesPerHourGlobal} lượt/giờ.`}>Số lượt trả lời/giờ mỗi hội thoại</span>
                 <input
                   type="number"
                   min={1}
@@ -692,7 +692,7 @@ export function BotOverviewTab({
               </label>
 
               <label className="space-y-1">
-                <span style={{ color: "var(--text-secondary)" }}>Khoảng cách tối thiểu (giây)</span>
+                <span style={{ color: "var(--text-secondary)" }}>Khoảng cách giữa các lượt trả lời (giây)</span>
                 <input
                   type="number"
                   min={2}

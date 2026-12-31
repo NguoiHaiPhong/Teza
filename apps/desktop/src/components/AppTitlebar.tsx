@@ -13,6 +13,7 @@ export function AppTitlebar({
   showAccounts,
   profiles,
   snapshots,
+  externalUnreadByKey,
   primaryUnreadCount,
   parallelOpen,
   dashboardOpen,
@@ -104,6 +105,7 @@ export function AppTitlebar({
         <TitlebarAccountTabs
           profiles={profiles}
           snapshots={snapshots}
+          externalUnreadByKey={externalUnreadByKey}
           primaryUnreadCount={primaryUnreadCount}
           parallelOpen={parallelOpen}
           dashboardOpen={dashboardOpen}

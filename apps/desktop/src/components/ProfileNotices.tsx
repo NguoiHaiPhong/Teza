@@ -18,6 +18,21 @@ export function ProfileNotices({ openThread, prefs, locked = false }: Props) {
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
   const destination = useRef<Promise<string | null> | null>(null);
+  const [wake, setWake] = useState(0);
+  useEffect(() => {
+    if (!profilesIpc.available() || locked) return;
+    let alive = true;
+    const stop = profilesIpc.onWorkspaceThread(() => {
+      if (alive) {
+        destination.current = null;
+        setWake(n => n + 1);
+      }
+    });
+    return () => {
+      alive = false;
+      void stop.then(fn => fn()).catch(() => undefined);
+    };
+  }, [locked]);
 
   useEffect(() => {
     if (locked || !profilesIpc.available()) return;
@@ -30,7 +45,7 @@ export function ProfileNotices({ openThread, prefs, locked = false }: Props) {
       if (tid) openThread(tid);
     }).catch(() => { destination.current = null; });
     return () => { live = false; };
-  }, [openThread, locked]);
+  }, [openThread, locked, wake]);
 
   useEffect(() => {
     if (!profilesIpc.available() || !prefs.enabled) return;

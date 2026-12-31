@@ -34,14 +34,27 @@ impl GuardState {
     pub fn reserve_delivery(&mut self, cfg: &BotConfig, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
         if self.is_human_takeover_active(thread_id, now_ms) { return Err("human_takeover"); }
         self.check_rate_limit(cfg, thread_id, now_ms)?;
+        self.record_reservation(thread_id, now_ms);
+        Ok(())
+    }
+
+    // A turn has already reserved its hourly slot. Later bubbles only move
+    // the cooldown boundary, and must still respect a manual takeover.
+    pub fn continue_delivery(&mut self, thread_id: &str, now_ms: i64) -> Result<(), &'static str> {
+        if self.is_human_takeover_active(thread_id, now_ms) {
+            return Err("human_takeover");
+        }
+        self.last_reply_ts.insert(thread_id.to_string(), now_ms);
+        Ok(())
+    }
+
+    fn record_reservation(&mut self, thread_id: &str, now_ms: i64) {
         self.last_reply_ts.insert(thread_id.to_string(), now_ms);
         self.global_reply_ts.push_back(now_ms);
         self.thread_reply_ts
             .entry(thread_id.to_string())
             .or_default()
             .push_back(now_ms);
-
-        Ok(())
     }
 
     pub fn record_bot_sent(&mut self, thread_id: &str, msg_id: Option<&str>, text: &str, now_ms: i64) {
@@ -346,6 +359,57 @@ pub(crate) fn looks_like_question_or_help(text: &str) -> bool {
     false
 }
 
+// Only exempt clear educational questions for the stock Auto preset. A real
+// complaint, an incident or a user's own escalation rules always take priority.
+fn general_policy_question(text: &str, keyword: &str, role: &BotRolePreset) -> bool {
+    if role.id != "auto_adaptive"
+        || role.kind != super::types::BotRoleKind::Auto
+        || !matches!(keyword, "hoan tien" | "khieu nai" | "lua dao")
+    {
+        return false;
+    }
+    let informational = [
+        "la gi",
+        "khai niem",
+        "dinh nghia",
+        "phan biet",
+        "phan tich",
+        "cach phong tranh",
+        "vi du ve",
+        "giai thich",
+        "so sanh",
+    ];
+    let personal = [
+        "toi bi",
+        "minh bi",
+        "em bi",
+        "cho toi",
+        "cho minh",
+        "cho em",
+        "don hang",
+        "ma don",
+        "bi lua",
+        "vua bi",
+        "yeu cau",
+        "doi hoan",
+        "muon hoan",
+        "khong nhan duoc",
+        "da chuyen",
+        "mat tien",
+        "khan cap",
+    ];
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = format!(" {words} ");
+    let has = |s: &&str| words.contains(&format!(" {s} "));
+    informational.iter().any(has)
+        && !personal.iter().any(has)
+        && role.handoff_keywords == super::types::auto_adaptive_preset().handoff_keywords
+}
+
 pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option<String> {
     if role.handoff_keywords.is_empty() {
         return None;
@@ -353,7 +417,10 @@ pub(crate) fn detect_handoff_keyword(text: &str, role: &BotRolePreset) -> Option
     let lower = strip_vi_accents(text).to_lowercase();
     for kw in &role.handoff_keywords {
         let norm_kw = strip_vi_accents(kw).to_lowercase();
-        if !norm_kw.is_empty() && lower.contains(&norm_kw) {
+        if !norm_kw.is_empty()
+            && lower.contains(&norm_kw)
+            && !general_policy_question(&lower, &norm_kw, role)
+        {
             return Some(kw.clone());
         }
     }
@@ -388,7 +455,72 @@ pub(crate) fn scrub_web_query(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_reply_counts_once_even_at_capacity_and_respects_takeover() {
+        let cfg = BotConfig {
+            max_replies_per_hour_per_thread: 1,
+            max_replies_per_hour_global: 2,
+            min_interval_secs_per_thread: 8,
+            ..Default::default()
+        };
+        let mut g = GuardState::default();
+        g.reserve_delivery(&cfg, "a", 1_000).unwrap();
+        g.continue_delivery("a", 2_000).unwrap();
+        g.continue_delivery("a", 3_000).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg, "a", 10_000), Err("min_interval"));
+        assert_eq!(g.reserve_delivery(&cfg, "a", 12_000), Err("thread_hourly_cap"));
+        g.reserve_delivery(&cfg, "b", 13_000).unwrap();
+        g.continue_delivery("b", 14_000).unwrap();
+        assert_eq!(g.reserve_delivery(&cfg, "c", 15_000), Err("global_hourly_cap"));
+        g.mark_human_takeover("b", 1, 15_000);
+        assert_eq!(g.continue_delivery("b", 16_000), Err("human_takeover"));
+        g.reserve_delivery(&cfg, "a", ONE_HOUR_MS + 20_000).unwrap();
+    }
+
     use super::*;
+
+    #[test]
+    fn auto_explains_general_concepts_but_respects_personal_and_custom_handoffs() {
+        let mut role = crate::bot::types::auto_adaptive_preset();
+        for msg in [
+            "Chính sách hoàn tiền là gì?",
+            "Định nghĩa khiếu nại",
+            "Cách phòng tránh lừa đảo?",
+        ] {
+            assert!(detect_handoff_keyword(msg, &role).is_none(), "{msg}");
+        }
+        for msg in [
+            "Hoàn tiền",
+            "Tôi yêu cầu hoàn tiền",
+            "Giải thích vì sao đơn hàng chưa hoàn tiền",
+            "Tôi vừa bị lừa đảo, phải làm gì?",
+            "Khiếu nại là gì, cho gặp quản lý",
+            "Sự cố khẩn",
+        ] {
+            assert!(detect_handoff_keyword(msg, &role).is_some(), "{msg}");
+        }
+        role.handoff_keywords = vec!["hoàn tiền".into()];
+        assert!(detect_handoff_keyword("Hoàn tiền là gì?", &role).is_some());
+        let sales = crate::bot::types::default_role_presets()
+            .into_iter()
+            .find(|r| r.id == "sales_cskh")
+            .unwrap();
+        assert!(detect_handoff_keyword("Hoàn tiền là gì?", &sales).is_some());
+    }
+
+    #[test]
+    fn ignore_only_blocks_the_triggering_sender() {
+        let cfg = BotConfig {
+            enabled: true,
+            blacklist_sender_ids: vec!["x".into()],
+            ..Default::default()
+        };
+        let mut guard = GuardState::default();
+        for id in ["x", "y"] {
+            let decision = evaluate_trigger(&cfg, &mut guard, "group", id, true, false, "@Bot", true, false, 1_700_000_000_000);
+            assert_eq!(matches!(decision, TriggerDecision::Skip("sender_blacklisted")), id == "x");
+        }
+    }
 
     #[test]
     fn guard_enforces_human_takeover_rate_limits_and_group_triggers() {

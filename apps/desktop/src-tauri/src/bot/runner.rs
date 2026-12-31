@@ -150,6 +150,86 @@ fn is_generic_photo_placeholder(text: &str) -> bool {
     )
 }
 
+// Prefer the original in this page, then the same thread's local lookup.
+// A visible snapshot alone never authorizes a media fetch.
+fn verify_quotes(msgs: &mut [ParallelPageMsg]) {
+    for i in 0..msgs.len() {
+        let Some(snapshot) = msgs[i].quote.take() else {
+            continue;
+        };
+        let Some(id) = snapshot.get("msgId").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        let Some(source) = msgs[..i].iter().find(|m| m.id == id) else {
+            msgs[i].quote = off_page_quote(&snapshot);
+            continue;
+        };
+        if source.recalled
+            || (!source.outgoing && source.sender_id.trim().is_empty())
+        {
+            continue;
+        }
+        let name = if source.outgoing && source.sender.is_empty() {
+            snapshot
+                .get("sender")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        } else {
+            &source.sender
+        };
+        msgs[i].quote = Some(serde_json::json!({
+            "msgId": id, "sender": name, "text": source.text,
+            "photo": is_photo_msg_type(&source.msg_type),
+        }));
+    }
+}
+
+fn off_page_quote(snapshot: &Value) -> Option<Value> {
+    let id = snapshot.get("msgId")?.as_str()?;
+    if let Some(source) = snapshot.get("source").filter(|s| s.is_object()) {
+        let sender = source["senderId"].as_str()?;
+        if sender.trim().is_empty() && source["outgoing"] != true {
+            return None;
+        }
+        return Some(serde_json::json!({
+            "msgId": id, "sender": source["sender"], "text": source["text"],
+            "photo": is_photo_msg_type(source["type"].as_str()?),
+        }));
+    }
+    // Missing originals may have a valid, visible text snippet from Zalo.
+    // Do not trust thumbnail URLs or cached OCR to reconstruct missing content.
+    let text = snapshot["text"].as_str()?.trim();
+    if is_generic_photo_placeholder(text) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "sender": snapshot["sender"], "text": text, "photo": false,
+    }))
+}
+
+fn cache_recognized(
+    cache: &mut HashMap<String, String>,
+    key: String,
+    result: Option<String>,
+) -> Option<String> {
+    let text = result.filter(|s| !s.trim().is_empty())?;
+    if cache.len() >= MAX_OCR_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, text.clone());
+    Some(text)
+}
+
+fn preferred_ocr<'a>(ids: &[String], texts: &'a HashMap<String, String>) -> &'a str {
+    ids.iter()
+        .find_map(|id| texts.get(id))
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
 fn collect_recent_photo_ids(
     msgs: &[&ParallelPageMsg],
     new_incoming: &[&ParallelPageMsg],
@@ -170,16 +250,11 @@ fn collect_recent_photo_ids(
     // 2. Quoted photo explicitly replied to by the newest trigger batch.
     for m in new_incoming.iter().rev() {
         if let Some(q) = &m.quote {
-            let has_thumb = q
-                .get("thumb")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
             if let Some(qid) = q.get("msgId").and_then(Value::as_str) {
-                let referenced_is_photo = has_thumb
-                    || msgs
-                        .iter()
-                        .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
-                if referenced_is_photo {
+                let referenced_is_photo = msgs
+                    .iter()
+                    .any(|hm| hm.id == qid && is_photo_msg_type(&hm.msg_type));
+                if referenced_is_photo || q["photo"] == true {
                     push_unique(qid);
                 }
             }
@@ -225,11 +300,7 @@ fn format_quote_prefix(quote: Option<&Value>, photo_ocr: &HashMap<String, String
             "Ảnh: {}",
             ocr.replace('\n', " ").chars().take(160).collect::<String>()
         )
-    } else if q
-        .get("thumb")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    } else if q.get("photo").and_then(Value::as_bool) == Some(true) {
         "Ảnh".to_string()
     } else {
         String::new()
@@ -303,6 +374,7 @@ fn incoming_batch<'a>(
     handled: Option<&str>,
     is_group: bool,
     bot_name: &str,
+    ignored: &[String],
 ) -> Vec<&'a ParallelPageMsg> {
     let Some(last) = msgs.last() else { return Vec::new(); };
     if last.ts != latest { return Vec::new(); }
@@ -315,6 +387,7 @@ fn incoming_batch<'a>(
         return default_batch;
     }
     let addresses_bot = |m: &ParallelPageMsg| -> bool {
+        if ignored.contains(&m.sender_id) { return false; }
         message_mentions_bot(&m.text, bot_name)
             || m.quote
                 .as_ref()
@@ -368,7 +441,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         return;
     };
 
-    let msgs: Vec<ParallelPageMsg> = page_val
+    let mut msgs: Vec<ParallelPageMsg> = page_val
         .get("messages")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
@@ -411,6 +484,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         }
     }
 
+    verify_quotes(&mut msgs);
     let bot_name_hint = cfg.bot_name.trim();
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
     let new_incoming = incoming_batch(
@@ -420,6 +494,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         last_handled_id.as_deref(),
         kind == "group",
         bot_name_hint,
+        &cfg.blacklist_sender_ids,
     );
     if new_incoming.is_empty() {
         return;
@@ -501,9 +576,8 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         .map(|r| r.custom_note.clone())
         .unwrap_or_default();
 
-    let msgs: Vec<_> = msgs.iter().filter(|m| {
-        !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
-    }).collect();
+    // Ignoring a sender controls who gets a reply, not whose words are in context.
+    let msgs: Vec<_> = msgs.iter().filter(|m| !m.recalled).collect();
 
     // Immediate keyword handoff check
     if let Some(kw) = detect_handoff_keyword(&combined_text, &role) {
@@ -526,14 +600,15 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     // (cached per message ID on BotManager so follow-up messages referencing earlier photos see them instantly).
     let mut photo_ocr_map: HashMap<String, String> = HashMap::new();
     let mut trigger_ocr_text = String::new();
+    let mut candidate_ids = Vec::new();
     if role.allow_image_ocr {
-        let candidate_ids = collect_recent_photo_ids(&msgs, &new_incoming);
+        candidate_ids = collect_recent_photo_ids(&msgs, &new_incoming);
         let mut fresh_ocr_count = 0usize;
-        for pid in candidate_ids {
+        for pid in &candidate_ids {
             let cache_key = format!("{slot}:{thread_id}:{pid}");
             let cached = { mgr.ocr_cache.lock().await.get(&cache_key).cloned() };
             let resolved = match cached {
-                Some(entry) => entry,
+                Some(entry) => Some(entry),
                 None => {
                     if fresh_ocr_count >= MAX_FRESH_OCR_PER_TURN {
                         continue;
@@ -557,30 +632,27 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
                         Some(data_url) => extract_ocr_text_from_data_url(&state, data_url).await,
                         None => None,
                     };
+                    let Some(_permit) = mgr.permit(ticket, &slot).await else {
+                        return;
+                    };
                     let mut cache = mgr.ocr_cache.lock().await;
-                    if cache.len() >= MAX_OCR_CACHE_ENTRIES {
-                        cache.clear();
-                    }
-                    cache.insert(cache_key, extracted.clone());
-                    extracted
+                    cache_recognized(&mut cache, cache_key, extracted)
                 }
             };
-            if let Some(text) = resolved.filter(|s| !s.trim().is_empty()) {
+            if let Some(text) = resolved {
                 if trigger_ocr_text.is_empty()
-                    && new_incoming.iter().any(|m| m.id == pid && is_photo_msg_type(&m.msg_type))
+                    && new_incoming
+                        .iter()
+                        .any(|m| &m.id == pid && is_photo_msg_type(&m.msg_type))
                 {
                     trigger_ocr_text = text.clone();
                 }
-                photo_ocr_map.insert(pid, text);
+                photo_ocr_map.insert(pid.clone(), text);
             }
         }
     }
 
-    let latest_ocr_snippet = if !trigger_ocr_text.is_empty() {
-        trigger_ocr_text.as_str()
-    } else {
-        photo_ocr_map.values().next().map(String::as_str).unwrap_or("")
-    };
+    let latest_ocr_snippet = preferred_ocr(&candidate_ids, &photo_ocr_map);
     let lookup_query = if latest_ocr_snippet.is_empty() {
         combined_text.clone()
     } else {
@@ -649,7 +721,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         !web_hits.is_empty(),
         !kb_hits.is_empty(),
         has_any_ocr,
-        needs_smart_gate,
     );
     let preferred = if use_smart && !cfg.smart_model.is_empty() {
         cfg.smart_model.as_str()
@@ -812,28 +883,31 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         None
     };
 
-    let draft = BotPendingDraft {
-            trigger_id: latest_msg.id.clone(),
-            observed_tail_id: trigger_tail_id,
-            sender_id: sender_id.clone(),
-            role_id: role.id.clone(),
-            id: format!("draft-{}-{}", now_ms(), thread_id),
-            profile_key: slot.clone(),
-            epoch,
-            thread_id: thread_id.clone(),
-            thread_title: thread_title.clone(),
-            sender_name: sender_name.clone(),
-            trigger_preview: combined_text.chars().take(120).collect(),
-            action: parsed.action.clone(),
-            reply_text: parsed.reply_text.clone(),
-            quote_msg_id: quote_id,
-            emoji: parsed.emoji.clone(),
-            role_name: role.name.clone(),
-            created_ts: now_ms(),
-            used_web_search: !web_hits.is_empty(),
-            used_knowledge: !kb_hits.is_empty(),
-            used_ocr: has_any_ocr,
-        };
+    let mut draft = BotPendingDraft {
+        is_group: kind == "group",
+        confirmed_ids: Vec::new(),
+        delivery_note: String::new(),
+        trigger_id: latest_msg.id.clone(),
+        observed_tail_id: trigger_tail_id,
+        sender_id: sender_id.clone(),
+        role_id: role.id.clone(),
+        id: format!("draft-{}-{}", now_ms(), thread_id),
+        profile_key: slot.clone(),
+        epoch,
+        thread_id: thread_id.clone(),
+        thread_title: thread_title.clone(),
+        sender_name: sender_name.clone(),
+        trigger_preview: combined_text.chars().take(120).collect(),
+        action: parsed.action.clone(),
+        reply_text: parsed.reply_text.clone(),
+        quote_msg_id: quote_id,
+        emoji: parsed.emoji.clone(),
+        role_name: role.name.clone(),
+        created_ts: now_ms(),
+        used_web_search: !web_hits.is_empty(),
+        used_knowledge: !kb_hits.is_empty(),
+        used_ocr: has_any_ocr,
+    };
     if reply_mode == BotReplyMode::Copilot {
         {
             let mut drafts = mgr.pending_drafts.lock().await;
@@ -873,9 +947,21 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     if remaining_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(remaining_delay_ms)).await;
     }
-    let send_res = execute_send_reply(&app, ticket, &draft).await;
+    let send_res = execute_send_reply(&app, ticket, &mut draft).await;
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-    let status = if send_res.is_ok() { "sent" } else { "failed" };
+    // A partially completed automatic reply must be reviewed, never retried automatically.
+    let status = if send_res.is_ok() {
+        "sent"
+    } else if !draft.confirmed_ids.is_empty() {
+        let mut drafts = mgr.pending_drafts.lock().await;
+        drafts.insert(0, draft.clone());
+        drafts.truncate(40);
+        drop(drafts);
+        let _ = app.emit_to("main", "teza://bot-draft", &draft);
+        "pending_approval"
+    } else {
+        "failed"
+    };
     let detail = send_res.err().unwrap_or_default();
     mgr.push_activity(
         &app,
@@ -965,10 +1051,73 @@ fn checked_target<'a>(
     Some(target)
 }
 
+fn validate_delivery(mut page: Value, draft: &BotPendingDraft) -> Result<(), String> {
+    // The lane is held throughout a burst, so dirty events alone cannot tell us
+    // that the owner took over. Exclude only this draft's confirmed sends.
+    let changed = "Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.";
+    let rows = page
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or(changed)?;
+    for id in &draft.confirmed_ids {
+        let pos = rows
+            .iter()
+            .position(|m| {
+                !id.is_empty()
+                    && m["id"] == id.as_str()
+                    && m["outgoing"] == true
+                    && m["recalled"] == false
+            })
+            .ok_or("Chưa xác minh được phần đã gửi. Hãy kiểm tra hội thoại.")?;
+        rows.remove(pos);
+    }
+    checked_target(
+        &page,
+        &draft.trigger_id,
+        &draft.observed_tail_id,
+        &draft.sender_id,
+        &draft.thread_id,
+        draft.is_group
+            && (draft.quote_msg_id.is_some()
+                || draft.action == "react"
+                || !draft.confirmed_ids.is_empty()),
+    )
+    .ok_or(changed)?;
+    Ok(())
+}
+
+async fn refresh_delivery(app: &AppHandle, draft: &BotPendingDraft) -> Result<(), String> {
+    let page = parallel::query_profile_internal(
+        app,
+        &draft.profile_key,
+        Query::Page {
+            epoch: draft.epoch,
+            thread: draft.thread_id.clone(),
+            before: None,
+            local_only: true,
+        },
+    )
+    .await?;
+    validate_delivery(page, draft)
+}
+
+fn keep_remainder(draft: &mut BotPendingDraft, remaining: &[String], reason: &str) -> String {
+    let sent = draft.confirmed_ids.len();
+    if sent == 0 {
+        return reason.to_owned();
+    }
+    draft.reply_text = remaining.join("\n\n");
+    draft.quote_msg_id = None;
+    // A fresh key invalidates any editor buffer holding the full pre-send text.
+    draft.id = format!("{}-part-{sent}", draft.id);
+    draft.delivery_note = format!("Đã gửi {sent}/{} phần. {reason}", sent + remaining.len());
+    draft.delivery_note.clone()
+}
+
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
     ticket: u64,
-    draft: &BotPendingDraft,
+    draft: &mut BotPendingDraft,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
@@ -977,19 +1126,9 @@ pub(crate) async fn execute_send_reply(
     let thread = &draft.thread_id;
     let stopped = "Bot đã dừng hoặc cấu hình đã thay đổi.";
     if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-    let page = parallel::query_profile_internal(app, slot, Query::Page {
-        epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
-    }).await?;
-    let allow_group_drift = draft.quote_msg_id.is_some() || draft.action == "react";
-    let target = checked_target(
-        &page,
-        &draft.trigger_id,
-        &draft.observed_tail_id,
-        &draft.sender_id,
-        thread,
-        allow_group_drift,
-    )
-    .ok_or("Hội thoại đã thay đổi. Hãy kiểm tra tin gốc và tin mới nhất trước khi gửi.")?;
+    refresh_delivery(app, draft).await?;
+    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+    let target = &draft.trigger_id;
 
     enum DeliveryPlan {
         React(Query),
@@ -1050,47 +1189,57 @@ pub(crate) async fn execute_send_reply(
             }
         }
         DeliveryPlan::Bubbles { chunks, quote_first } => {
-            let mut sent_any = false;
             for (idx, chunk) in chunks.iter().enumerate() {
-                if idx > 0 {
-                    // Natural typing pause proportional to the next bubble's length.
-                    let pause_ms =
-                        (650 + (chunk.chars().count() as u64).saturating_mul(11)).clamp(750, 1750);
-                    tokio::time::sleep(Duration::from_millis(pause_ms)).await;
-                    if crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked).is_err() {
-                        break;
-                    }
-                    let Some(_lease) = mgr.permit(ticket, slot).await else {
-                        break;
-                    };
-                    if mgr.guard.lock().await.is_human_takeover_active(thread, now_ms()) {
-                        break;
-                    }
-                }
-                let query = Query::Send {
-                    epoch: draft.epoch,
-                    thread: thread.clone(),
-                    text: chunk.clone(),
-                    reply_to: if idx == 0 { quote_first.clone() } else { None },
-                };
-                match parallel::query_profile_internal(app, slot, query).await {
-                    Ok(sent) => {
-                        sent_any = true;
-                        if let Some(_lease) = mgr.permit(ticket, slot).await {
-                            mgr.guard.lock().await.record_bot_sent(
-                                thread,
-                                sent.get("id").and_then(Value::as_str),
-                                chunk,
-                                now_ms(),
-                            );
+                let result: Result<Value, String> = async {
+                    if idx > 0 {
+                        let pause_ms = (650 + (chunk.chars().count() as u64).saturating_mul(11))
+                            .clamp(750, 1750);
+                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                        crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+                        if mgr.permit(ticket, slot).await.is_none() {
+                            return Err(stopped.into());
                         }
+                        refresh_delivery(app, draft).await?;
+                        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
+                        mgr.guard
+                            .lock()
+                            .await
+                            .continue_delivery(thread, now_ms())
+                            .map_err(|reason| {
+                                format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
+                            })?;
                     }
+                    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
+                    parallel::query_profile_internal(
+                        app,
+                        slot,
+                        Query::Send {
+                            epoch: draft.epoch,
+                            thread: thread.clone(),
+                            text: chunk.clone(),
+                            reply_to: if idx == 0 { quote_first.clone() } else { None },
+                        },
+                    )
+                    .await
+                }
+                .await;
+                let sent = match result {
+                    Ok(value) => value,
                     Err(err) => {
-                        if sent_any {
+                        if idx > 0 {
                             let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
+                            return Err(keep_remainder(draft, &chunks[idx..], &err));
                         }
                         return Err(err);
                     }
+                };
+                let id = sent.get("id").and_then(Value::as_str);
+                draft.confirmed_ids.push(id.unwrap_or_default().to_owned());
+                if let Some(_lease) = mgr.permit(ticket, slot).await {
+                    mgr.guard
+                        .lock()
+                        .await
+                        .record_bot_sent(thread, id, chunk, now_ms());
                 }
             }
         }
@@ -1144,6 +1293,51 @@ impl BotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_preserves_only_unconfirmed_text_and_revalidates_the_page() {
+        let mut draft: BotPendingDraft = serde_json::from_value(serde_json::json!({
+            "triggerId":"10","senderId":"a","roleId":"","id":"d1","profileKey":"B","epoch":1,
+            "threadId":"g","threadTitle":"","senderName":"","triggerPreview":"","action":"reply",
+            "replyText":"one\n\ntwo\n\nthree","quoteMsgId":"10","roleName":"","createdTs":1,
+            "usedWebSearch":false,"usedKnowledge":false,"usedOcr":false
+        }))
+        .unwrap();
+        draft.observed_tail_id = "10".into();
+        draft.confirmed_ids.push("sent".into());
+        let reason = keep_remainder(&mut draft, &["two".into(), "three".into()], "offline");
+        assert!(reason.contains("1/3") && reason.contains("offline"));
+        assert_eq!(draft.reply_text, "two\n\nthree");
+        assert!(draft.quote_msg_id.is_none());
+        assert_ne!(draft.id, "d1");
+        let page = serde_json::json!({"messages":[
+            {"id":"10","outgoing":false,"senderId":"a","recalled":false},
+            {"id":"sent","outgoing":true,"recalled":false}
+        ]});
+        for group in [false, true] {
+            draft.is_group = group;
+            assert!(validate_delivery(page.clone(), &draft).is_ok());
+            let mut recalled = page.clone();
+            recalled["messages"][0]["recalled"] = true.into();
+            assert!(validate_delivery(recalled, &draft).is_err());
+            let mut missing = page.clone();
+            missing["messages"][1]["id"] = "unconfirmed".into();
+            assert!(validate_delivery(missing, &draft).is_err());
+            for (outgoing, sender) in [(true, "me"), (false, "a"), (false, "b")] {
+                let mut changed = page.clone();
+                changed["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!(
+                        {"id":"new","outgoing":outgoing,"senderId":sender,"recalled":false}
+                    ));
+                assert_eq!(
+                    validate_delivery(changed, &draft).is_ok(),
+                    group && sender == "b"
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_unchanged_incoming_messages_may_be_sent_against() {
         let page = |id:&str, out:bool, recalled:bool| serde_json::json!({
@@ -1227,19 +1421,87 @@ mod tests {
             .unwrap()
         };
         let msgs = vec![mk(4, "a", "hi"), mk(5, "b", "hi"), mk(6, "b", "hi")];
-        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ").len(), 2);
-        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ").len(), 1);
-        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ").is_empty());
-        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ").is_empty());
+        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ", &[]).len(), 2);
+        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ", &[]).len(), 1);
+        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ", &[]).is_empty());
+        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ", &[]).is_empty());
 
         // Group @mention is preserved even when another member says "ok" right after in the same burst.
         let group_msgs = vec![
             mk(10, "user_b", "@Long Vũ báo giá giúp mình"),
             mk(11, "user_c", "ok"),
         ];
-        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
+        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ", &[]);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].sender_id, "user_b");
+        // An ignored mention must not take precedence over an eligible one.
+        let mut burst = group_msgs;
+        burst.push(mk(12, "user_c", "@Long Vũ hello"));
+        let picked = incoming_batch(&burst, 9, 12, None, true, "Long Vũ", &["user_c".into()]);
+        assert_eq!(picked[0].sender_id, "user_b");
+    }
+
+    #[test]
+    fn quotes_preserve_context_but_require_a_verified_original_for_ocr() {
+        let mut page: Vec<ParallelPageMsg> = serde_json::from_value(serde_json::json!([
+            {"ts":1,"id":"p","sender":"X","senderId":"x","type":"photo","text":"[Ảnh]","outgoing":false,"recalled":false},
+            {"ts":2,"id":"m","sender":"Y","senderId":"y","type":"text","text":"ok","outgoing":false,"recalled":false}
+        ])).unwrap();
+        let cache = HashMap::from([("p".into(), "private".into())]);
+        for (sender, recalled, qid) in [
+            ("x", false, "p"),
+            ("z", true, "p"),
+            ("z", false, "missing"),
+            ("", false, "p"),
+            ("z", false, "p"),
+        ] {
+            page[0].sender_id = sender.into();
+            page[0].recalled = recalled;
+            page[1].quote = Some(
+                serde_json::json!({"msgId":qid,"thumb":"url","sender":"snapshot","text":"old"}),
+            );
+            verify_quotes(&mut page);
+            let line = format_history_line(&page[1], "Bot", &cache).unwrap();
+            if qid == "missing" {
+                assert!(line.contains("old"));
+                assert!(!line.contains("private"));
+            } else if !sender.is_empty() && !recalled {
+                assert!(line.contains("private"));
+            } else {
+                assert!(page[1].quote.is_none());
+                assert!(!line.contains("private"));
+                assert!(collect_recent_photo_ids(&[&page[1]], &[&page[1]]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn quotes_beyond_page_preserve_text_but_never_trust_unverified_images() {
+        let mut q = serde_json::json!({"msgId":"old","sender":"A","text":"snippet","thumb":"url"});
+        let fallback = off_page_quote(&q).unwrap();
+        assert_eq!(fallback["text"], "snippet");
+        assert!(fallback.get("msgId").is_none());
+        q["source"] = serde_json::json!({"senderId":"","sender":"A","outgoing":false,"text":"actual","type":"chat.photo"});
+        assert!(off_page_quote(&q).is_none());
+        q["source"]["senderId"] = "x".into();
+        let verified = off_page_quote(&q).unwrap();
+        assert_eq!(verified["text"], "actual");
+        assert_eq!(verified["photo"], true);
+        assert_eq!(verified["msgId"], "old");
+    }
+
+    #[test]
+    fn ocr_retries_transient_errors_and_follows_photo_priority() {
+        let mut cache = HashMap::new();
+        let ids = ["new".into(), "old".into()];
+        cache_recognized(&mut cache, "old".into(), Some("history".into()));
+        for result in [None, Some("  ".into())] {
+            assert!(cache_recognized(&mut cache, "new".into(), result).is_none());
+            assert!(!cache.contains_key("new"));
+            assert_eq!(preferred_ocr(&ids, &cache), "history");
+        }
+        cache_recognized(&mut cache, "new".into(), Some("latest".into()));
+        assert_eq!(preferred_ocr(&ids, &cache), "latest");
     }
 
     #[test]

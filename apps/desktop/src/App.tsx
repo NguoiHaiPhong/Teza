@@ -124,6 +124,7 @@ import { useGroupExit } from "./app/groups/useGroupExit";
 import { useModeration } from "./app/groups/useModeration";
 import { useBootstrap } from "./app/session/useBootstrap";
 import { useReadReceipts } from "./app/conversation/useReadReceipts";
+import { useAccountWorkspaces } from "./components/parallel/useAccountWorkspaces";
 import { ParallelInbox } from "./components/parallel/ParallelInbox";
 import { openInbox, useParallelLauncher } from "./components/parallel/launcher";
 import { useProfiles } from "./components/parallel/useProfiles";
@@ -296,8 +297,15 @@ export default function App({
     account.myProfile?.uid,
     layoutState.hasBlockingOverlayRef,
   );
+  const profilesState = useProfiles({
+    enabled: authed && !isPopoutMode && !lockState.isLocked,
+    activeOpen: Boolean(parallel.target),
+    sessionKey: account.myProfile?.uid,
+  });
+  const isWorkerWindow =
+    profilesState.profiles?.some((p) => p.active && p.coordinator === false) ?? false;
   const botBadge = useBotQuickBadge(
-    authed && !isPopoutMode && !lockState.isLocked,
+    authed && !isPopoutMode && !lockState.isLocked && !isWorkerWindow,
     (alert) => {
       feedback.setSocialNotice({
         text: `Bot chuyển người thật (${alert.threadTitle}): ${alert.reason}`,
@@ -314,15 +322,31 @@ export default function App({
       parallel.close();
     }
   }, [aiChatOpen, parallel.target, parallel.close]);
-  const profilesState = useProfiles({
-    enabled: authed && !isPopoutMode && !lockState.isLocked,
-    activeOpen: Boolean(parallel.target),
-    sessionKey: account.myProfile?.uid,
-  });
   const [parallelView, setParallelView] = useState<{ tab: string; dashboardOpen: boolean }>({
     tab: unified,
     dashboardOpen: false,
   });
+  const primaryUnreadCount = useMemo(
+    () =>
+      inbox.threads.reduce(
+        (sum, th) =>
+          th.is_hidden || th.is_archived || th.is_muted ? sum : sum + (th.unread_count || 0),
+        0,
+      ),
+    [inbox.threads],
+  );
+  const workerChrome = useAccountWorkspaces(
+    parallel,
+    profilesState.profiles,
+    parallelView.tab,
+    (text) => feedback.setSocialNotice({ text, tone: "warn" }),
+    {
+      snapshots: profilesState.snapshots,
+      primaryUnreadCount,
+      bot: botBadge,
+    },
+  );
+  const titlebarBotBadge = isWorkerWindow ? (workerChrome?.bot ?? botBadge) : botBadge;
   const handleReorderAccounts = useCallback(
     (keys: string[]) => {
       if (!profilesIpc.available()) return;
@@ -332,15 +356,6 @@ export default function App({
         .catch(() => undefined);
     },
     [profilesState.refresh],
-  );
-  const primaryUnreadCount = useMemo(
-    () =>
-      inbox.threads.reduce(
-        (sum, th) =>
-          th.is_hidden || th.is_archived || th.is_muted ? sum : sum + (th.unread_count || 0),
-        0,
-      ),
-    [inbox.threads],
   );
   const overlayState = useOverlayState({
     parallelOpen: !!parallel.target,
@@ -713,11 +728,12 @@ export default function App({
       showAccounts={authed && !authChecking && !lockState.isLocked}
       profiles={profilesState.allProfiles ?? profilesState.profiles ?? []}
       snapshots={profilesState.snapshots}
+      externalUnreadByKey={isWorkerWindow ? workerChrome?.unreadByKey : undefined}
       primaryUnreadCount={primaryUnreadCount}
       parallelOpen={Boolean(parallel.target)}
       dashboardOpen={parallelView.dashboardOpen}
       activeParallelTab={parallelView.tab}
-      botBadge={botBadge}
+      botBadge={titlebarBotBadge}
       onOpenBotStudio={(tab) => openInbox({ botStudio: true, botTab: tab })}
       onSelectPrimary={parallel.close}
       onSelectUnified={() => openInbox({ key: unified })}
@@ -791,7 +807,7 @@ export default function App({
         <ProfileNotices
           openThread={openThread.openThreadById}
           prefs={toasts.notifyPrefs}
-          locked={lockState.isLocked}
+          locked={!authed || authChecking || lockState.isLocked}
         />
       )}
       {!isPopoutMode && showUpdateBanner && availableUpdate && (

@@ -193,6 +193,40 @@ export function cycle(keys: string[], current: string, step: number) {
   return keys[(start + step + keys.length) % keys.length];
 }
 
+export function workspaceRoute(target: Target, activeKey: string, worker: boolean, mergedKey: string) {
+  if (target.thread) {
+    if (worker || !target.key || target.key === activeKey || target.key === mergedKey ||
+        target.epoch === undefined || !Number.isSafeInteger(target.epoch) || target.epoch < 0) return;
+    return { kind: "account", key: target.key, target: { thread: target.thread, epoch: target.epoch } } as const;
+  }
+  if (target.key && target.key !== mergedKey && target.key !== activeKey) {
+    return { kind: "account", key: target.key } as const;
+  }
+  if (!worker) return;
+  if (target.botStudio) {
+    return target.botTab
+      ? ({ kind: "bot", tab: target.botTab } as const)
+      : ({ kind: "bot" } as const);
+  }
+  if (target.addAccount) return { kind: "add" } as const;
+  if (target.manage) return { kind: "manage" } as const;
+  if (target.key === mergedKey) return { kind: "unified" } as const;
+}
+
+export function accountStep(
+  profiles: readonly { key: string; active: boolean }[], tab: string | undefined, step: number,
+) {
+  const active = profiles.find(p => p.active)?.key;
+  if (!active || profiles.length < 2) return undefined;
+  const keys = profiles.map(p => p.key);
+  const key = cycle(keys, tab && keys.includes(tab) ? tab : active, step);
+  return { key, primary: key === active };
+}
+
+export function followInboxEnd(atEnd: boolean, paging: boolean, restoring: boolean) {
+  return atEnd && !paging && !restoring;
+}
+
 export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }

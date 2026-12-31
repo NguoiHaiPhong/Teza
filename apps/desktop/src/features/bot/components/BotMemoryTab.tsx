@@ -254,10 +254,10 @@ export function BotMemoryTab({
           busy={mutating}
           onClose={() => setCreatingKind(null)}
           onCreateContact={(profile) =>
-            saveEdit(() => botIpc.upsertContactMemory(profileKey, profile), () => setCreatingKind(null))
+            saveEdit(() => botIpc.upsertContactMemory(profileKey, profile, "create"), () => setCreatingKind(null))
           }
           onCreateTopic={(topic) =>
-            saveEdit(() => botIpc.upsertTopicMemory(profileKey, topic), () => setCreatingKind(null))
+            saveEdit(() => botIpc.upsertTopicMemory(profileKey, topic, "create"), () => setCreatingKind(null))
           }
         />
       )}
@@ -334,7 +334,7 @@ export function BotMemoryTab({
                         <button
                           type="button"
                           disabled={mutating}
-                          onClick={() => void saveEdit(() => botIpc.upsertContactMemory(profileKey, editingContact), () => setEditingContact(null))}
+                          onClick={() => void saveEdit(() => botIpc.upsertContactMemory(profileKey, editingContact, "edit"), () => setEditingContact(null))}
                           className="rounded-lg px-3 py-1 font-semibold disabled:opacity-45"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >
@@ -449,7 +449,7 @@ export function BotMemoryTab({
                         <button
                           type="button"
                           disabled={mutating}
-                          onClick={() => void saveEdit(() => botIpc.upsertTopicMemory(profileKey, editingTopic), () => setEditingTopic(null))}
+                          onClick={() => void saveEdit(() => botIpc.upsertTopicMemory(profileKey, editingTopic, "edit"), () => setEditingTopic(null))}
                           className="rounded-lg px-3 py-1 font-semibold disabled:opacity-45"
                           style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                         >

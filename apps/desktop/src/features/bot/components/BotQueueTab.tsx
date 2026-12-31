@@ -130,7 +130,7 @@ export function BotQueueTab({
       {/* Co-pilot pending approval queue */}
       <div className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
-          Nháp chờ duyệt gửi (Chế độ Co-pilot · {drafts.length})
+          Nháp chờ duyệt gửi ({drafts.length})
         </h3>
         {drafts.length === 0 ? (
           <div className="rounded-2xl p-6 text-center text-xs" style={{ background: "var(--bg-surface)", color: "var(--text-secondary)", border }}>
@@ -163,6 +163,11 @@ export function BotQueueTab({
                 <div className="rounded-xl px-3 py-2 text-[11px]" style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}>
                   Tin đến: "{d.triggerPreview}"
                 </div>
+                {d.deliveryNote && (
+                  <p role="status" className="font-medium" style={{ color: "var(--text-primary)" }}>
+                    {d.deliveryNote} Hãy kiểm tra hội thoại trước khi gửi phần còn lại.
+                  </p>
+                )}
                 {d.action === "react" ? (
                   <div>Thả cảm xúc {d.emoji}</div>
                 ) : (

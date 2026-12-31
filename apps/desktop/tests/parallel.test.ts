@@ -190,3 +190,42 @@ test("a cleared history and a deleted first row do not reappear after refresh", 
     assert.equal(await refreshHistory(original, read, () => false), original);
   }
 });
+
+import { accountStep, followInboxEnd, workspaceRoute } from "../src/domain/parallel.ts";
+
+test("keyboard tabs start from the visible account and return to the full primary chat", () => {
+  const profiles = [{ key: "A", active: false }, { key: "B", active: true }];
+  assert.deepEqual(accountStep(profiles, undefined, 1), { key: "A", primary: false });
+  assert.deepEqual(accountStep(profiles, "A", -1), { key: "B", primary: true });
+  assert.equal(accountStep(profiles.slice(1), undefined, 1), undefined);
+  assert.equal(accountStep([], "missing", 1), undefined);
+});
+
+test("late images follow the bottom only when not reading older history", () => {
+  assert.equal(followInboxEnd(true, false, false), true);
+  assert.equal(followInboxEnd(false, false, false), false);
+  assert.equal(followInboxEnd(true, true, false), false);
+  assert.equal(followInboxEnd(true, false, true), false);
+});
+
+test("live accounts use their own main window and global actions return to the coordinator", () => {
+  for (const [active, peer] of [["A", "B"], ["B", "A"]]) {
+    const route = (target: Parameters<typeof workspaceRoute>[0], worker = false) =>
+      workspaceRoute(target, active, worker, "*");
+    assert.deepEqual(route({ key: peer }), { kind: "account", key: peer });
+    assert.deepEqual(route({ key: peer }, true), { kind: "account", key: peer });
+    assert.equal(route({ key: active }), undefined);
+    assert.equal(route({ key: "*" }), undefined);
+    assert.deepEqual(route({ key: "*" }, true), { kind: "unified" });
+    assert.deepEqual(route({ addAccount: true }, true), { kind: "add" });
+    assert.deepEqual(route({ botStudio: true }, true), { kind: "bot" });
+    assert.deepEqual(route({ botStudio: true, botTab: "queue" }, true), { kind: "bot", tab: "queue" });
+    assert.deepEqual(route({ manage: true }, true), { kind: "manage" });
+    assert.deepEqual(route({ key: peer, thread: "dm", epoch: 1 }), {
+      kind: "account", key: peer, target: { thread: "dm", epoch: 1 },
+    });
+    assert.equal(route({ key: peer, thread: "dm" }), undefined);
+    assert.equal(route({ key: peer, thread: "dm", epoch: -1 }), undefined);
+    assert.equal(route({ key: peer, thread: "dm", epoch: 1 }, true), undefined);
+  }
+});

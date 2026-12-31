@@ -33,6 +33,7 @@ export const ko: Record<TranslationKey, string> = {
   parallelMore: "더 보기",
   parallelFrom: "보내는 계정",
   parallelSend: "전송",
+  workspaceUnavailable: "계정을 열 수 없습니다. 연결 및 앱 잠금을 확인하세요.",
   parallelFailed: "결과를 확인하지 못했습니다. 새로 고침 후 다시 시도하세요.",
   parallelRead: "읽음으로 표시",
   parallelPlaceholder: "메시지 입력 · Shift+Enter로 줄바꿈",

@@ -31,6 +31,7 @@ export const vi = {
   parallelMore: "Xem thêm",
   parallelFrom: "Gửi bằng",
   parallelSend: "Gửi",
+  workspaceUnavailable: "Chưa thể mở tài khoản. Hãy kiểm tra kết nối và khóa ứng dụng.",
   parallelFailed: "Chưa xác nhận được kết quả. Hãy làm mới và kiểm tra trước khi thử lại.",
   parallelRead: "Đánh dấu đã đọc",
   parallelPlaceholder: "Nhập tin nhắn · Shift+Enter để xuống dòng",
