@@ -90,23 +90,37 @@ pub(crate) struct Frame {
 }
 
 fn frame(window: &WebviewWindow) -> Option<Frame> {
+    let maximized = window.is_maximized().ok()?;
+    if maximized {
+        if let Some(normal) = crate::window_bounds::last_normal(window.app_handle()) {
+            return Some(Frame {
+                position: PhysicalPosition::new(normal.x, normal.y),
+                size: PhysicalSize::new(normal.width, normal.height),
+                maximized,
+            });
+        }
+    }
     Some(Frame {
         position: window.outer_position().ok()?,
         size: window.inner_size().ok()?,
-        maximized: window.is_maximized().ok()?,
+        maximized,
     })
 }
 
 fn show(window: &WebviewWindow, bounds: Option<Frame>) -> Result<(), String> {
     let _ = window.unminimize();
     if let Some(bounds) = bounds {
-        if bounds.maximized {
-            let _ = window.maximize();
-        } else {
-            let _ = window.unmaximize();
-            let _ = window.set_position(bounds.position);
-            let _ = window.set_size(bounds.size);
-        }
+        crate::window_bounds::apply_bounds(
+            window,
+            crate::window_bounds::SavedWindowBounds {
+                x: bounds.position.x,
+                y: bounds.position.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+                maximized: bounds.maximized,
+            },
+            false,
+        );
     }
     window.show().map_err(|_| FAILED)?;
     let _ = window.set_focus();
@@ -229,6 +243,7 @@ pub(crate) fn conceal(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
         crate::hide_all_webapp_children(app);
         window.hide().map_err(|_| FAILED)?;
+        crate::window_bounds::relinquish(app);
         crate::webview_memory::apply_tray_hidden_memory_profile(app);
     }
     Ok(())
@@ -321,6 +336,7 @@ async fn navigate(
                     hide_worker(app, key).await;
                     return Err(FAILED.into());
                 }
+                crate::window_bounds::relinquish(app);
             }
             *visible = Some(key.clone());
             return Ok(());
