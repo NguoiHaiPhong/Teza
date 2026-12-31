@@ -696,7 +696,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
         !web_hits.is_empty(),
         !kb_hits.is_empty(),
         has_any_ocr,
-        needs_smart_gate,
     );
     let preferred = if use_smart && !cfg.smart_model.is_empty() {
         cfg.smart_model.as_str()

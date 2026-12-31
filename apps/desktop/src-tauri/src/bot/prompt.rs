@@ -136,11 +136,9 @@ pub(crate) fn should_use_smart_model(
     has_web: bool,
     has_kb: bool,
     has_ocr: bool,
-    needs_smart_gate: bool,
 ) -> bool {
-    if needs_smart_gate {
-        return false;
-    }
+    // The group prompt decides whether to participate. Complexity and the
+    // available sources decide which model should evaluate that prompt.
     if has_web || has_kb || has_ocr {
         return true;
     }
@@ -205,7 +203,7 @@ fn split_long_block(block: &str) -> Vec<String> {
     if clean.is_empty() {
         return Vec::new();
     }
-    if clean.chars().count() <= SINGLE_BUBBLE_MAX_CHARS || clean.contains("```") {
+    if clean.chars().count() <= SINGLE_BUBBLE_MAX_CHARS {
         return vec![clean.to_string()];
     }
     let (units, joiner): (Vec<String>, &str) = if clean.contains('\n') {
@@ -251,6 +249,15 @@ fn split_long_block(block: &str) -> Vec<String> {
 /// Splits a long Bot reply into 1..=3 natural Zalo chat bubbles so replies feel
 /// like a real person messaging instead of one giant wall of text.
 pub(crate) fn split_reply_bubbles(text: &str) -> Vec<String> {
+    // Preserve blank lines, indentation and trailing spaces inside code,
+    // even when the model leaves a fence open.
+    if text.contains("```")
+        || text
+            .lines()
+            .any(|line| line.trim_start().starts_with("~~~"))
+    {
+        return vec![text.to_owned()];
+    }
     let normalized = text.replace("\r\n", "\n");
     let mut raw_blocks: Vec<String> = Vec::new();
     let mut acc = Vec::new();
@@ -603,7 +610,6 @@ pub(crate) async fn run_simulation(
         !web_hits.is_empty(),
         !kb_hits.is_empty(),
         false,
-        false,
     );
     let preferred = if use_smart && !cfg.smart_model.is_empty() {
         cfg.smart_model.as_str()
@@ -727,10 +733,42 @@ mod tests {
     #[test]
     fn auto_adaptive_role_routes_banter_to_fast_and_tech_to_smart() {
         let auto = super::super::types::auto_adaptive_preset();
-        assert!(!should_use_smart_model(&auto, "Nay đi ăn lẩu không Long Vũ?", false, false, false, false));
-        assert!(should_use_smart_model(&auto, "Viết giúp anh công thức Excel lọc tồn kho", false, false, false, false));
-        assert!(should_use_smart_model(&auto, "chào", false, false, true, false));
-        assert!(!should_use_smart_model(&auto, "lỗi máy", false, false, false, true));
+        assert!(!should_use_smart_model(
+            &auto,
+            "Nay đi ăn lẩu không Long Vũ?",
+            false,
+            false,
+            false
+        ));
+        assert!(should_use_smart_model(
+            &auto,
+            "Viết giúp anh công thức Excel lọc tồn kho",
+            false,
+            false,
+            false
+        ));
+        assert!(should_use_smart_model(&auto, "chào", false, false, true));
+        assert!(should_use_smart_model(
+            &auto,
+            "lỗi máy",
+            false,
+            false,
+            false
+        ));
+        let gated = build_bot_system_prompt("QA", &auto, true, "QA", "", true);
+        assert!(gated.contains("không gọi trực tiếp tên bạn"));
+        assert!(gated.contains("action=\"ignore\""));
+    }
+
+    #[test]
+    fn code_blocks_keep_spacing_and_indentation_across_empty_lines() {
+        for fence in ["```", "~~~"] {
+            let answer =
+                format!("Ví dụ\n\n{fence}python\nif ready:\n\n    run()  \n{fence}\n\nXong");
+            assert_eq!(split_reply_bubbles(&answer), vec![answer]);
+            let truncated = format!("{fence}python\r\nif ready:\r\n\r\n    run()");
+            assert_eq!(split_reply_bubbles(&truncated), vec![truncated]);
+        }
     }
 
     #[test]
