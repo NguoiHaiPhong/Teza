@@ -48,6 +48,7 @@ pub(crate) struct BotManager {
     pub(crate) last_handled_msg_id: Mutex<HashMap<String, String>>,
     pub(crate) debounce_seq: Mutex<HashMap<String, (i64, i64)>>,
     pub(crate) active_cancels: Mutex<HashMap<String, AiCancelToken>>,
+    pub(crate) ocr_cache: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl BotManager {
@@ -78,6 +79,7 @@ impl BotManager {
             last_handled_msg_id: Mutex::new(HashMap::new()),
             debounce_seq: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
+            ocr_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -179,6 +181,7 @@ impl BotManager {
             *self.guard.lock().await = GuardState::default();
             self.handoffs.lock().await.clear();
             self.pending_drafts.lock().await.clear();
+            self.ocr_cache.lock().await.clear();
         }
         self.activated_at.store(memory::now_ms(), std::sync::atomic::Ordering::Release);
         self.seen_thread_ts.lock().await.clear();

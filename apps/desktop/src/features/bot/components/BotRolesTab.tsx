@@ -9,7 +9,11 @@ import {
   type BotRolePreset,
 } from "../../../infrastructure/ipc/bot";
 import { useBotPage } from "./useBotPage";
-import { normalizeFold, roleBadgeAccent } from "../domain/botHelpers";
+import {
+  filterBotThreadAssignments,
+  roleBadgeAccent,
+  type BotThreadFilterKind,
+} from "../domain/botHelpers";
 
 export function BotRolesTab({
   config,
@@ -29,8 +33,18 @@ export function BotRolesTab({
   );
   const [threads, setThreads] = useState<BotProfileThreadOption[]>([]);
   const [query, setQuery] = useState("");
-  const matches = threads.filter(row => normalizeFold(row.title + " " + row.id).includes(normalizeFold(query)));
-  const results = useBotPage(matches, query);
+  const [threadFilter, setThreadFilter] = useState<BotThreadFilterKind>("all");
+  const matches = filterBotThreadAssignments(
+    threads,
+    config.threadRules,
+    {
+      defaultDmEnabled: config.defaultDmEnabled,
+      defaultGroupTrigger: config.defaultGroupTrigger,
+    },
+    query,
+    threadFilter,
+  );
+  const results = useBotPage(matches, `${threadFilter}:${query}`);
   const [loadingThreads, setLoadingThreads] = useState(false);
   const threadReqRef = useRef(0);
 
@@ -323,15 +337,45 @@ export function BotRolesTab({
           </button>
         </div>
 
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
-          placeholder="Tìm hội thoại theo tên hoặc mã"
-          aria-label="Tìm hội thoại theo tên hoặc mã"
-          className="w-full rounded-xl px-3 py-2 text-xs outline-none"
-          style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.currentTarget.value)}
+            placeholder="Tìm hội thoại theo tên hoặc mã"
+            aria-label="Tìm hội thoại theo tên hoặc mã"
+            className="min-w-[200px] flex-1 rounded-xl px-3 py-2 text-xs outline-none"
+            style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+          />
+          <div className="flex flex-wrap gap-1 text-[11px]">
+            {(
+              [
+                { id: "all", label: "Tất cả" },
+                { id: "group", label: "Nhóm" },
+                { id: "direct", label: "Cá nhân" },
+                { id: "enabled", label: "Đang bật" },
+              ] as const
+            ).map((f) => {
+              const active = threadFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  data-testid={`bot-roles-filter-${f.id}`}
+                  onClick={() => setThreadFilter(f.id)}
+                  className="rounded-lg px-2.5 py-1.5 font-medium transition"
+                  style={
+                    active
+                      ? { background: "var(--accent)", color: "var(--text-on-accent)" }
+                      : { background: "var(--bg-sidebar)", color: "var(--text-secondary)", border }
+                  }
+                >
+                  {f.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
         {results.controls}
         {!config.profileKey ? (
           <p className="py-4 text-center text-xs" style={{ color: "var(--text-secondary)" }}>

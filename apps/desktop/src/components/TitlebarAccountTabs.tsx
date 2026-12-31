@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Inbox, LayoutGrid, Plus, PowerOff } from "lucide-react";
+import { Bot, Inbox, LayoutGrid, Plus, PowerOff } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
   accountAccent,
@@ -81,6 +81,14 @@ export interface TitlebarAccountTabsProps {
   parallelOpen: boolean;
   dashboardOpen: boolean;
   activeParallelTab: string;
+  botBadge?: {
+    botEnabled: boolean;
+    emergencyStopped: boolean;
+    totalAttention: number;
+    pendingDrafts: number;
+    openHandoffs: number;
+  };
+  onOpenBotStudio?: (tab?: "overview" | "queue") => void;
   onSelectPrimary: () => void;
   onSelectUnified: () => void;
   onSelectAccount: (key: string) => void;
@@ -96,6 +104,8 @@ export function TitlebarAccountTabs({
   parallelOpen,
   dashboardOpen,
   activeParallelTab,
+  botBadge,
+  onOpenBotStudio,
   onSelectPrimary,
   onSelectUnified,
   onSelectAccount,
@@ -288,6 +298,41 @@ export function TitlebarAccountTabs({
           </button>
         );
       })}
+
+      {onOpenBotStudio && botBadge && (botBadge.botEnabled || botBadge.totalAttention > 0) && (
+        <button
+          type="button"
+          data-testid="titlebar-bot-quick-btn"
+          onClick={() => onOpenBotStudio(botBadge.totalAttention > 0 ? "queue" : "overview")}
+          title={
+            botBadge.totalAttention > 0
+              ? `Trợ lý Bot: ${botBadge.pendingDrafts} nháp chờ duyệt, ${botBadge.openHandoffs} yêu cầu người thật`
+              : "Trợ lý Bot đang hoạt động — bấm để mở"
+          }
+          className="hover-menu ml-0.5 inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition"
+          style={
+            botBadge.totalAttention > 0
+              ? {
+                  background: "rgba(249,115,22,0.16)",
+                  color: "#fb923c",
+                  border: "1px solid rgba(249,115,22,0.38)",
+                }
+              : {
+                  background: "rgba(34,197,94,0.14)",
+                  color: "#4ade80",
+                  border: "1px solid rgba(34,197,94,0.32)",
+                }
+          }
+        >
+          <Bot size={13} />
+          <span>Bot</span>
+          {botBadge.totalAttention > 0 && (
+            <span className="rounded-full bg-orange-500 px-1.5 py-0.5 text-[9.5px] font-bold leading-none text-white tabular-nums">
+              {botBadge.totalAttention > 99 ? "99+" : botBadge.totalAttention}
+            </span>
+          )}
+        </button>
+      )}
 
       <button
         type="button"

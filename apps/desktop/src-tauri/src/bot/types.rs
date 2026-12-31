@@ -6,13 +6,13 @@ fn default_true() -> bool {
     true
 }
 fn default_debounce_secs() -> u64 {
-    4
+    2
 }
 fn default_min_delay_ms() -> u64 {
-    1800
+    1200
 }
 fn default_max_delay_ms() -> u64 {
-    4200
+    2500
 }
 fn default_takeover_mins() -> u64 {
     20
@@ -30,10 +30,10 @@ fn default_memory_batch_interval() -> u32 {
     15
 }
 fn default_dm_role() -> String {
-    "sales_cskh".to_string()
+    "auto_adaptive".to_string()
 }
 fn default_group_role() -> String {
-    "tech_assistant".to_string()
+    "auto_adaptive".to_string()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -202,13 +202,36 @@ impl Default for BotConfig {
     }
 }
 
+pub(crate) fn auto_adaptive_preset() -> BotRolePreset {
+    BotRolePreset {
+        id: "auto_adaptive".to_string(),
+        name: "Tự động linh hoạt (Đa năng)".to_string(),
+        kind: BotRoleKind::Auto,
+        instructions: "Đóng vai một bác học thông thái, am hiểu sâu rộng nhưng gần gũi, dí dỏm và nhắn tin tự nhiên như người thật (không lên mặt, không sách vở khô khan). Tự cảm nhận mục đích và không khí từng tin nhắn để chuyển nhịp mượt mà: (1) Hỏi mua hàng/giá/chính sách -> giải đáp lịch sự, rành mạch, tuyệt đối không bịa giá hay tồn kho; (2) Hỏi kỹ thuật/nghiệp vụ/Excel/ảnh lỗi -> phân tích sắc sảo, súc tích, đi thẳng giải pháp; (3) Hỏi tin tức/kiến thức/đời sống/tra cứu -> giải thích sáng rõ, thú vị, có dẫn nguồn khi tra web; (4) Mọi người trêu đùa/tán gẫu/cà khịa vui -> tung hứng hóm hỉnh, duyên dáng như một vị bác học vui tính trong nhóm, hoặc thả cảm xúc gọn khi hợp lý.".to_string(),
+        allow_web_search: true,
+        allow_image_ocr: true,
+        allow_reactions: true,
+        knowledge_dir: String::new(),
+        handoff_keywords: vec![
+            "hoàn tiền".into(),
+            "khiếu nại".into(),
+            "lừa đảo".into(),
+            "gặp quản lý".into(),
+            "gặp chủ shop".into(),
+            "nói chuyện với người thật".into(),
+            "sự cố khẩn".into(),
+        ],
+    }
+}
+
 pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
     vec![
+        auto_adaptive_preset(),
         BotRolePreset {
             id: "sales_cskh".to_string(),
             name: "CSKH & Bán hàng".to_string(),
             kind: BotRoleKind::SalesCskh,
-            instructions: "Trả lời lịch sự, thân thiện, rõ ràng về sản phẩm, giá cả và chính sách. Chỉ dùng thông tin có thật trong kho tài liệu hoặc hội thoại; tuyệt đối không tự bịa giá/tồn kho. Nếu khách khiếu nại, đòi hoàn tiền, trả giá sâu hoặc yêu cầu gặp người phụ trách, hãy chuyển về chủ nhân (handoff).".to_string(),
+            instructions: "Trả lời lịch sự, thân thiện, rõ ràng về sản phẩm, giá cả và chính sách. Chỉ dùng thông tin có thật trong kho tài liệu hoặc hội thoại; tuyệt đối không tự bịa giá/tồn kho. Nếu khách khiếu nại, đòi hoàn tiền, trả giá sâu hoặc yêu cầu gặp quản lý, hãy chuyển cho người phụ trách (handoff).".to_string(),
             allow_web_search: true,
             allow_image_ocr: true,
             allow_reactions: true,
@@ -226,7 +249,7 @@ pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
             id: "tech_assistant".to_string(),
             name: "Trợ lý Kỹ thuật & Nghiệp vụ".to_string(),
             kind: BotRoleKind::TechAssistant,
-            instructions: "Trả lời ngắn gọn, chính xác, đi thẳng vào giải pháp kỹ thuật hoặc quy trình nghiệp vụ. Đọc kỹ ảnh chụp lỗi/bảng biểu nếu có. Ưu tiên tra kho tài liệu nội bộ của vai trò này và tìm kiếm Internet khi cần tài liệu/lỗi mới.".to_string(),
+            instructions: "Khi có câu hỏi kỹ thuật, quy trình hay xử lý lỗi/ảnh bảng biểu: trả lời sắc bén, gọn, đi thẳng giải pháp và ưu tiên kho tài liệu nội bộ. Khi đồng nghiệp trong nhóm đang đùa vui, thoải mái tung hứng hài hước ngắn gọn thay vì trả lời cứng nhắc.".to_string(),
             allow_web_search: true,
             allow_image_ocr: true,
             allow_reactions: true,
@@ -237,7 +260,7 @@ pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
             id: "web_lookup".to_string(),
             name: "Tra cứu & Hỏi đáp Internet".to_string(),
             kind: BotRoleKind::WebLookup,
-            instructions: "Đóng vai trợ lý tra cứu thông tin nhanh, khách quan, cập nhật từ Internet. Tóm tắt gọn gàng bằng gạch đầu dòng, nêu rõ thời điểm/nguồn tham khảo khi có kết quả web.".to_string(),
+            instructions: "Tra cứu và tổng hợp thông tin nhanh, khách quan, cập nhật từ Internet như một người am hiểu. Tóm tắt gọn gàng, nêu rõ thời điểm/nguồn tham khảo khi có kết quả web.".to_string(),
             allow_web_search: true,
             allow_image_ocr: true,
             allow_reactions: false,
@@ -248,7 +271,7 @@ pub(crate) fn default_role_presets() -> Vec<BotRolePreset> {
             id: "casual_friend".to_string(),
             name: "Bạn tán gẫu vui vẻ".to_string(),
             kind: BotRoleKind::CasualFriend,
-            instructions: "Trò chuyện tự nhiên, gần gũi, dí dỏm vừa phải, linh hoạt xưng hô theo phong cách của từng người. Tránh giọng cứng nhắc kiểu tổng đài. Nếu tin nhắn chỉ mang tính cảm thán không cần đáp dài, hãy chọn chỉ thả cảm xúc (react) hoặc bỏ qua (ignore).".to_string(),
+            instructions: "Nhắn tin duyên dáng, dí dỏm, bắt trend và tung hứng tự nhiên như một thành viên thật trong nhóm. Linh hoạt xưng hô theo từng người, đổi cách mở đầu đa dạng, không dùng giọng tổng đài. Nếu chỉ là câu cảm thán ngắn không cần đáp dài, chọn thả cảm xúc (react) hoặc bỏ qua (ignore).".to_string(),
             allow_web_search: true,
             allow_image_ocr: true,
             allow_reactions: true,

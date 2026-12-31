@@ -258,6 +258,13 @@ export const botIpc = {
   pickKnowledgeDir: (): Promise<string | null> => invoke("bot_pick_knowledge_dir"),
   testSimulate: (request: BotSimulateRequest): Promise<BotSimulateResult> =>
     invoke("bot_test_simulate", { request }),
+  probeActiveAntigravityModels: async (): Promise<string[]> => {
+    if (!isTauri()) return [];
+    const res = await invoke<{ models?: Array<{ value?: string }> }>("ai_probe_antigravity", {
+      cliPath: null,
+    });
+    return (res.models ?? []).map((m) => (m.value ?? "").trim()).filter(Boolean);
+  },
   onStatus: (fn: (slot: string) => void) =>
     listen<string>("teza://bot-status", (e) => fn(e.payload)),
   onDraft: (fn: (draft: BotPendingDraft) => void) =>

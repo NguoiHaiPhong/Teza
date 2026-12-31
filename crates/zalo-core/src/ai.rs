@@ -7290,6 +7290,81 @@ pub async fn ai_chat_stream_session_with_backends<F>(
     cancel: Option<&AiCancelToken>,
     mcp_bridge: Option<&ZeroClawMcpBridgeConfig>,
     permission_cb: Option<AcpPermissionCallback>,
+    on_event: F,
+) -> Result<AiReplyDto>
+where
+    F: FnMut(AiStreamEvent),
+{
+    ai_chat_stream_session_internal(
+        cfg,
+        relay,
+        data_dir_hint,
+        acp_manager,
+        antigravity_acp,
+        session_id,
+        history,
+        user_prompt,
+        cancel,
+        mcp_bridge,
+        permission_cb,
+        true,
+        on_event,
+    )
+    .await
+}
+
+/// Sandboxed external-facing variant (e.g. autonomous chat responder):
+/// never attaches MCP bridges and omits the in-app `[Teza Runtime Context]` note so
+/// internal Teza/Antigravity/settings wording cannot leak into outgoing chat replies.
+#[allow(clippy::too_many_arguments)]
+pub async fn ai_chat_stream_sandboxed_with_backends<F>(
+    cfg: &AiConfig,
+    relay: &RelayConfig,
+    data_dir_hint: Option<&Path>,
+    acp_manager: Option<&ZeroClawAcpManager>,
+    antigravity_acp: Option<&AntigravityAcpManager>,
+    session_id: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+    cancel: Option<&AiCancelToken>,
+    permission_cb: Option<AcpPermissionCallback>,
+    on_event: F,
+) -> Result<AiReplyDto>
+where
+    F: FnMut(AiStreamEvent),
+{
+    ai_chat_stream_session_internal(
+        cfg,
+        relay,
+        data_dir_hint,
+        acp_manager,
+        antigravity_acp,
+        session_id,
+        history,
+        user_prompt,
+        cancel,
+        None,
+        permission_cb,
+        false,
+        on_event,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ai_chat_stream_session_internal<F>(
+    cfg: &AiConfig,
+    relay: &RelayConfig,
+    data_dir_hint: Option<&Path>,
+    acp_manager: Option<&ZeroClawAcpManager>,
+    antigravity_acp: Option<&AntigravityAcpManager>,
+    session_id: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+    cancel: Option<&AiCancelToken>,
+    mcp_bridge: Option<&ZeroClawMcpBridgeConfig>,
+    permission_cb: Option<AcpPermissionCallback>,
+    append_runtime_context: bool,
     mut on_event: F,
 ) -> Result<AiReplyDto>
 where
@@ -7306,7 +7381,7 @@ where
     }
 
     let mut system_prompt = sanitize_system_prompt(&cfg.system_prompt);
-    if cfg.backend == AiBackend::Zeroclaw {
+    if append_runtime_context && cfg.backend == AiBackend::Zeroclaw {
         if let Some(mcp) = mcp_bridge {
             let ctx_note = build_zeroclaw_mcp_system_context_note(cfg, mcp);
             if !ctx_note.is_empty() {
@@ -7314,7 +7389,7 @@ where
                 system_prompt.push_str(&ctx_note);
             }
         }
-    } else if cfg.backend == AiBackend::Antigravity {
+    } else if append_runtime_context && cfg.backend == AiBackend::Antigravity {
         let ctx_note = match mcp_bridge {
             Some(mcp) => build_antigravity_mcp_system_context_note(cfg, mcp),
             None => build_antigravity_isolated_system_context_note(cfg),

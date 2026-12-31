@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Lock, RefreshCw } from "lucide-react";
 import { AppTitlebar } from "./components/AppTitlebar";
+import { useBotQuickBadge } from "./features/bot";
 import { QrLoginModal } from "./components/QrLoginModal";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
@@ -294,6 +295,19 @@ export default function App({
     authed && !isPopoutMode && !lockState.isLocked,
     account.myProfile?.uid,
     layoutState.hasBlockingOverlayRef,
+  );
+  const botBadge = useBotQuickBadge(
+    authed && !isPopoutMode && !lockState.isLocked,
+    (alert) => {
+      feedback.setSocialNotice({
+        text: `Bot chuyển người thật (${alert.threadTitle}): ${alert.reason}`,
+        tone: "warn",
+        action: {
+          label: "Mở Bot",
+          onClick: () => openInbox({ botStudio: true, botTab: "queue" }),
+        },
+      });
+    },
   );
   useEffect(() => {
     if (aiChatOpen && parallel.target) {
@@ -703,6 +717,8 @@ export default function App({
       parallelOpen={Boolean(parallel.target)}
       dashboardOpen={parallelView.dashboardOpen}
       activeParallelTab={parallelView.tab}
+      botBadge={botBadge}
+      onOpenBotStudio={(tab) => openInbox({ botStudio: true, botTab: tab })}
       onSelectPrimary={parallel.close}
       onSelectUnified={() => openInbox({ key: unified })}
       onSelectAccount={(key) => openInbox({ key })}
@@ -807,6 +823,7 @@ export default function App({
           target={parallel.target}
           profilesState={profilesState}
           aiSettingsOpen={preferences.settingsOpen}
+          botAttentionCount={botBadge.totalAttention}
           onOpenAiSettings={() => {
             preferences.setSettingsInitialTab("ai");
             setSettingsOpen(true);

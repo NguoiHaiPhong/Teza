@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use zalo_core::data_dir::write_private_atomic;
 
 use super::types::{
-    default_role_presets, BotActivityEntry, BotConfig, BotContactProfile, BotMemoryStore,
-    BotRolePreset, BotTopicMemory,
+    auto_adaptive_preset, default_role_presets, BotActivityEntry, BotConfig, BotContactProfile,
+    BotMemoryStore, BotRolePreset, BotTopicMemory,
 };
 
 const BOT_DIR: &str = "bot";
@@ -83,6 +83,8 @@ pub(crate) fn sanitize_config(mut cfg: BotConfig) -> BotConfig {
         .collect();
     if roles.is_empty() {
         roles = default_role_presets();
+    } else if !roles.iter().any(|r| r.id == "auto_adaptive") && roles.len() < MAX_ROLES {
+        roles.insert(0, auto_adaptive_preset());
     }
     let has_role = |id: &str| roles.iter().any(|r| r.id == id);
     let fallback_role = roles[0].id.clone();
