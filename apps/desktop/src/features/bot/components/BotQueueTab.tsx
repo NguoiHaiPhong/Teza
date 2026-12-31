@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, SendHorizontal, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Loader2, SendHorizontal, X } from "lucide-react";
 import type {
   BotActivityEntry,
   BotHandoffAlert,
@@ -8,6 +8,8 @@ import type {
 import { botActionMeta } from "../domain/botHelpers";
 
 export function BotQueueTab({
+  owner,
+  canApprove,
   drafts,
   handoffs,
   activity,
@@ -15,6 +17,8 @@ export function BotQueueTab({
   onDismissDraft,
   onResolveHandoff,
 }: {
+  owner: string;
+  canApprove: boolean;
   drafts: BotPendingDraft[];
   handoffs: BotHandoffAlert[];
   activity: BotActivityEntry[];
@@ -22,13 +26,54 @@ export function BotQueueTab({
   onDismissDraft: (draftId: string) => Promise<void>;
   onResolveHandoff: (handoffId: string) => Promise<void>;
 }) {
+  const [error, setError] = useState("");
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const border = "1px solid var(--border-subtle)";
   const openHandoffs = handoffs.filter((h) => !h.resolved);
 
+  async function runAction(id: string, task: () => Promise<void>) {
+    setError("");
+    setBusyId(id);
+    try {
+      await task();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <div className="space-y-5">
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl px-4 py-2.5 text-xs"
+          style={{
+            background: "var(--danger-bg)",
+            color: "var(--danger-text)",
+            border: "1px solid rgba(239,68,68,0.3)",
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      {!canApprove && drafts.length > 0 && (
+        <div
+          className="rounded-xl px-4 py-2.5 text-xs"
+          style={{
+            background: "rgba(245,158,11,0.12)",
+            color: "#fbbf24",
+            border: "1px solid rgba(245,158,11,0.3)",
+          }}
+        >
+          Đã khóa gửi. Hãy kiểm tra trạng thái bật Bot và kết nối của tài khoản trước khi duyệt.
+        </div>
+      )}
+
       {/* Handoff alerts (Human Escalation) */}
       {openHandoffs.length > 0 && (
         <div className="space-y-2">
@@ -54,8 +99,9 @@ export function BotQueueTab({
               </div>
               <button
                 type="button"
-                onClick={() => void onResolveHandoff(h.id)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl px-3 py-1.5 font-semibold"
+                disabled={busyId === h.id}
+                onClick={() => void runAction(h.id, () => onResolveHandoff(h.id))}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl px-3 py-1.5 font-semibold disabled:opacity-45"
                 style={{ background: "var(--bg-surface)", color: "var(--text-primary)", border }}
               >
                 <CheckCircle2 size={13} /> Đã xử lý
@@ -77,12 +123,14 @@ export function BotQueueTab({
         ) : (
           drafts.map((d) => {
             const text = edits[d.id] ?? d.replyText;
+            const isSending = sendingId === d.id;
+            const isDismissing = busyId === d.id;
             return (
               <div key={d.id} className="space-y-2.5 rounded-2xl p-4 text-xs" style={{ background: "var(--bg-surface)", border }}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                      {d.threadTitle}
+                      {owner} → {d.threadTitle}
                     </span>
                     <span className="mx-1.5 opacity-60">·</span>
                     <span style={{ color: "var(--text-secondary)" }}>{d.senderName}</span>
@@ -99,38 +147,49 @@ export function BotQueueTab({
                 <div className="rounded-xl px-3 py-2 text-[11px]" style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}>
                   Tin đến: "{d.triggerPreview}"
                 </div>
-                <textarea
-                  rows={3}
-                  value={text}
-                  onChange={(e) => setEdits((prev) => ({ ...prev, [d.id]: e.currentTarget.value }))}
-                  className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
-                  style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
-                />
+                {d.action === "react" ? (
+                  <div>Thả cảm xúc {d.emoji}</div>
+                ) : (
+                  <textarea
+                    rows={3}
+                    value={text}
+                    onChange={(e) => {
+                      const value = e.currentTarget.value;
+                      setEdits((prev) => ({ ...prev, [d.id]: value }));
+                    }}
+                    className="w-full rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
+                    style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+                  />
+                )}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
-                    disabled={sendingId === d.id}
-                    onClick={() => void onDismissDraft(d.id)}
-                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5"
+                    disabled={isSending || isDismissing}
+                    onClick={() => void runAction(d.id, () => onDismissDraft(d.id))}
+                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-3 py-1.5 disabled:opacity-45"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <X size={13} /> Bỏ qua
                   </button>
                   <button
                     type="button"
-                    disabled={sendingId === d.id}
+                    disabled={!canApprove || sendingId !== null || isDismissing || (d.action !== "react" && !text.trim())}
                     onClick={async () => {
+                      setError("");
                       setSendingId(d.id);
                       try {
                         await onApproveDraft(d.id, text);
+                      } catch (err) {
+                        setError("Chưa xác nhận gửi. Kiểm tra hội thoại trước khi thử lại. " + String(err));
                       } finally {
                         setSendingId(null);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 font-semibold"
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 font-semibold transition disabled:opacity-45"
                     style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                   >
-                    <SendHorizontal size={13} /> Duyệt & Gửi ngay
+                    {isSending ? <Loader2 size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
+                    <span>Duyệt & Gửi ngay</span>
                   </button>
                 </div>
               </div>
