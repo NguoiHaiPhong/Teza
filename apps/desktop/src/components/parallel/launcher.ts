@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { Target } from "../../domain/parallel";
 import { mediaCache } from "./mediaCache";
 import { InboxMemory } from "../../domain/parallel";
@@ -22,6 +22,7 @@ export function useParallelLauncher(
   uid?: string,
   hasBlockingOverlayRef?: RefObject<boolean>,
 ) {
+  const onStep = useRef<((step: number) => void) | null>(null);
   const sessionKey = enabled ? (uid ?? "__session__") : "";
   const [state, setState] = useState<{
     sessionKey: string;
@@ -70,12 +71,7 @@ export function useParallelLauncher(
       if (isParallelShortcutBlocked(hasBlockingOverlayRef?.current)) return;
       event.preventDefault();
       event.stopPropagation();
-      const nextTarget: Target = { step: event.shiftKey ? -1 : 1 };
-      setState((prev) =>
-        prev.sessionKey === sessionKey
-          ? { ...prev, target: nextTarget }
-          : { sessionKey, target: nextTarget, memory: new InboxMemory() },
-      );
+      onStep.current?.(event.shiftKey ? -1 : 1);
     }
     window.addEventListener(openEvent, show);
     window.addEventListener("keydown", key, true);
@@ -86,6 +82,7 @@ export function useParallelLauncher(
   }, [enabled, sessionKey, hasBlockingOverlayRef]);
 
   return {
+    onStep,
     memory: effective.memory,
     target: enabled ? effective.target : null,
     close: () => setState((prev) => ({ ...prev, target: null })),

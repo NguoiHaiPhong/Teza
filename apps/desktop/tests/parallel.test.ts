@@ -190,3 +190,20 @@ test("a cleared history and a deleted first row do not reappear after refresh", 
     assert.equal(await refreshHistory(original, read, () => false), original);
   }
 });
+
+import { accountStep, followInboxEnd } from "../src/domain/parallel.ts";
+
+test("keyboard tabs start from the visible account and return to the full primary chat", () => {
+  const profiles = [{ key: "A", active: false }, { key: "B", active: true }];
+  assert.deepEqual(accountStep(profiles, undefined, 1), { key: "A", primary: false });
+  assert.deepEqual(accountStep(profiles, "A", -1), { key: "B", primary: true });
+  assert.equal(accountStep(profiles.slice(1), undefined, 1), undefined);
+  assert.equal(accountStep([], "missing", 1), undefined);
+});
+
+test("late images follow the bottom only when not reading older history", () => {
+  assert.equal(followInboxEnd(true, false, false), true);
+  assert.equal(followInboxEnd(false, false, false), false);
+  assert.equal(followInboxEnd(true, true, false), false);
+  assert.equal(followInboxEnd(true, false, true), false);
+});

@@ -193,6 +193,20 @@ export function cycle(keys: string[], current: string, step: number) {
   return keys[(start + step + keys.length) % keys.length];
 }
 
+export function accountStep(
+  profiles: readonly { key: string; active: boolean }[], tab: string | undefined, step: number,
+) {
+  const active = profiles.find(p => p.active)?.key;
+  if (!active || profiles.length < 2) return undefined;
+  const keys = profiles.map(p => p.key);
+  const key = cycle(keys, tab && keys.includes(tab) ? tab : active, step);
+  return { key, primary: key === active };
+}
+
+export function followInboxEnd(atEnd: boolean, paging: boolean, restoring: boolean) {
+  return atEnd && !paging && !restoring;
+}
+
 export function validMessages(messages: Message[], now: number) {
   return messages.filter(m => m.ttl <= 0 || m.ts + m.ttl > now);
 }

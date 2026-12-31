@@ -8,6 +8,7 @@ import { QuickMessageRow } from "./QuickMessageRow";
 import { useI18n } from "../../i18n";
 import {
   localDayKey,
+  followInboxEnd,
   refreshHistory,
   routeId,
   validMessages,
@@ -66,6 +67,22 @@ export function QuickChat({
   const scroll = useRef<HTMLDivElement>(null);
   const offset = useRef<number | undefined>(undefined);
   const scrollEnd = useRef(true);
+  const content = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const box = scroll.current;
+    const rows = content.current;
+    if (!box || !rows || typeof ResizeObserver === "undefined") return;
+    // Media may acquire its intrinsic size after the page effect has run.
+    const observer = new ResizeObserver(() => {
+      if (followInboxEnd(scrollEnd.current, pagingRef.current, offset.current !== undefined)) {
+        box.scrollTop = box.scrollHeight;
+      }
+    });
+    observer.observe(rows);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [id]);
   const latestReq = useRef(0);
   const pageRef = useRef(page);
   pageRef.current = page;
@@ -449,6 +466,7 @@ export function QuickChat({
           </p>
         )}
 
+        <div ref={content} className="flow-root">
         {visibleMessages.map((m, idx) => {
           const prev = idx > 0 ? visibleMessages[idx - 1] : undefined;
           const showDayDivider = !prev || localDayKey(prev.ts) !== localDayKey(m.ts);
@@ -483,6 +501,7 @@ export function QuickChat({
             />
           );
         })}
+        </div>
       </div>
 
       <QuickComposer
