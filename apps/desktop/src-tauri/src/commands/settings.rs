@@ -950,6 +950,8 @@ pub(crate) fn app_set_passcode_locked(app: AppHandle, state: State<'_, AppState>
         crate::commands::popout::close_all_chat_popout_windows(&app);
         hide_all_webapp_children(&app);
         notify_popup::force_destroy_sync(&app, &state.notify_popup);
+    } else {
+        crate::bot::preflight::on_passcode_unlocked(&app);
     }
 }
 

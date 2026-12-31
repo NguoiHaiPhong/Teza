@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen, Globe, Image, Plus, RefreshCw, Save, Smile, Trash2 } from "lucide-react";
 import {
   botIpc,
@@ -8,7 +8,8 @@ import {
   type BotReplyMode,
   type BotRolePreset,
 } from "../../../infrastructure/ipc/bot";
-import { roleBadgeAccent } from "../domain/botHelpers";
+import { useBotPage } from "./useBotPage";
+import { normalizeFold, roleBadgeAccent } from "../domain/botHelpers";
 
 export function BotRolesTab({
   config,
@@ -17,7 +18,7 @@ export function BotRolesTab({
 }: {
   config: BotConfig;
   saving: boolean;
-  onSaveConfig: (next: BotConfig) => Promise<void>;
+  onSaveConfig: (next: BotConfig) => Promise<boolean>;
 }) {
   const [selectedRoleId, setSelectedRoleId] = useState(config.roles[0]?.id || "sales_cskh");
   const [draftRole, setDraftRole] = useState<BotRolePreset>(
@@ -27,36 +28,47 @@ export function BotRolesTab({
     () => (draftRole?.handoffKeywords ?? []).join(", "),
   );
   const [threads, setThreads] = useState<BotProfileThreadOption[]>([]);
+  const [query, setQuery] = useState("");
+  const matches = threads.filter(row => normalizeFold(row.title + " " + row.id).includes(normalizeFold(query)));
+  const results = useBotPage(matches, query);
   const [loadingThreads, setLoadingThreads] = useState(false);
+  const threadReqRef = useRef(0);
 
   const border = "1px solid var(--border-subtle)";
 
+  const savedRole = JSON.stringify(config.roles.find((r) => r.id === selectedRoleId) ?? config.roles[0]);
   useEffect(() => {
     const found = config.roles.find((r) => r.id === selectedRoleId) ?? config.roles[0];
     if (found) {
       setDraftRole(found);
       setKeywordsText(found.handoffKeywords.join(", "));
     }
-  }, [selectedRoleId, config.roles]);
+  }, [selectedRoleId, savedRole, config.profileKey]);
 
-  async function reloadThreads() {
+  const reloadThreads = useCallback(async () => {
+    const reqId = ++threadReqRef.current;
     if (!config.profileKey || !botIpc.available()) {
       setThreads([]);
+      setLoadingThreads(false);
       return;
     }
     setLoadingThreads(true);
     try {
-      setThreads(await botIpc.listProfileThreads(config.profileKey));
+      const rows = await botIpc.listProfileThreads(config.profileKey);
+      if (threadReqRef.current === reqId) setThreads(rows);
     } catch {
-      setThreads([]);
+      if (threadReqRef.current === reqId) setThreads([]);
     } finally {
-      setLoadingThreads(false);
+      if (threadReqRef.current === reqId) setLoadingThreads(false);
     }
-  }
+  }, [config.profileKey]);
 
   useEffect(() => {
     void reloadThreads();
-  }, [config.profileKey]);
+    return () => {
+      ++threadReqRef.current;
+    };
+  }, [reloadThreads]);
 
   async function saveRoleEdits() {
     if (!draftRole) return;
@@ -84,15 +96,17 @@ export function BotRolesTab({
       knowledgeDir: "",
       handoffKeywords: [],
     };
-    await onSaveConfig({ ...config, roles: [...config.roles, nextRole] });
-    setSelectedRoleId(id);
+    if (await onSaveConfig({ ...config, roles: [...config.roles, nextRole] })) {
+      setSelectedRoleId(id);
+    }
   }
 
   async function deleteCustomRole(id: string) {
     if (config.roles.length <= 1) return;
     const nextRoles = config.roles.filter((r) => r.id !== id);
-    await onSaveConfig({ ...config, roles: nextRoles });
-    setSelectedRoleId(nextRoles[0].id);
+    if (await onSaveConfig({ ...config, roles: nextRoles })) {
+      setSelectedRoleId(nextRoles[0].id);
+    }
   }
 
   async function pickFolder() {
@@ -188,7 +202,7 @@ export function BotRolesTab({
                 type="button"
                 disabled={saving}
                 onClick={() => void saveRoleEdits()}
-                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold"
+                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold transition disabled:opacity-45"
                 style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
               >
                 <Save size={13} /> Lưu vai trò
@@ -225,7 +239,7 @@ export function BotRolesTab({
                   onChange={(e) => setDraftRole({ ...draftRole, allowWebSearch: e.currentTarget.checked })}
                 />
                 <Globe size={13} style={{ color: "#10b981" }} />
-                <span>Tra cứu Internet thời gian thực</span>
+                <span>Tra cứu chủ đề công khai khi được bật ở Tổng quan</span>
               </label>
               <label className="inline-flex items-center gap-1.5">
                 <input
@@ -309,6 +323,16 @@ export function BotRolesTab({
           </button>
         </div>
 
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+          placeholder="Tìm hội thoại theo tên hoặc mã"
+          aria-label="Tìm hội thoại theo tên hoặc mã"
+          className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+          style={{ background: "var(--bg-input)", color: "var(--text-primary)", border }}
+        />
+        {results.controls}
         {!config.profileKey ? (
           <p className="py-4 text-center text-xs" style={{ color: "var(--text-secondary)" }}>
             Hãy chọn tài khoản chạy Bot ở tab Tổng quan trước.
@@ -318,8 +342,13 @@ export function BotRolesTab({
             Chưa tải được danh sách hội thoại của tài khoản Bot (đảm bảo tài khoản đã bật kết nối nền).
           </p>
         ) : (
-          <div className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
-            {threads.slice(0, 60).map((th) => {
+          <div key={results.page} className="max-h-80 space-y-1.5 overflow-y-auto pr-1">
+            {!matches.length && (
+              <p className="py-4 text-center text-xs" style={{ color: "var(--text-secondary)" }}>
+                Không có hội thoại phù hợp.
+              </p>
+            )}
+            {results.items.map((th) => {
               const rule = config.threadRules[th.id];
               const enabled = rule
                 ? rule.enabled

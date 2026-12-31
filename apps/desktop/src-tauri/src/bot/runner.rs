@@ -15,8 +15,10 @@ use super::memory::{
     build_memory_context, now_ms, update_contact_observation, update_topic_observation,
 };
 use super::ocr_helper::extract_ocr_text_from_data_url;
-use super::prompt::{build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role};
-use super::storage::{save_activity, save_memory};
+use super::prompt::{
+    bot_session_slug, build_bot_system_prompt, invoke_sandboxed_ai, parse_bot_decision, select_role,
+};
+use super::storage::save_activity;
 use super::types::{
     BotActivityEntry, BotHandoffAlert, BotPendingDraft, BotReplyMode, BotRoleKind,
 };
@@ -26,6 +28,10 @@ use super::BotManager;
 /// Inspect the bot profile's snapshot after a `DIRTY` signal and schedule debounced replies
 /// for any threads with new unread incoming messages.
 pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
+    let state = app.state::<AppState>();
+    if crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked).is_err() {
+        return;
+    }
     let mgr = app.state::<BotManager>();
     let ticket = *mgr.generation.read().await;
     if mgr.permit(ticket, &slot).await.is_none() { return; }
@@ -37,84 +43,77 @@ pub(crate) async fn handle_profile_dirty(app: AppHandle, slot: String) {
         return;
     };
 
-    // On first poll after enabling, baseline existing timestamps so historical threads don't fire.
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
+    let started = mgr.activated_at.load(std::sync::atomic::Ordering::Acquire);
+    let delay = mgr.config.lock().await.debounce_secs;
     let mut baseline = mgr.seen_thread_ts.lock().await;
-    if baseline.is_empty() {
-        for r in rows {
-            if let (Some(id), Some(ts)) = (
-                r.get("id").and_then(Value::as_str),
-                r.get("ts").and_then(Value::as_i64),
-            ) {
-                baseline.insert(id.to_string(), ts);
-            }
-        }
-        return;
-    }
-
-    let mut changed: Vec<(String, String, String, i64)> = Vec::new();
-    for r in rows {
-        let Some(tid) = r.get("id").and_then(Value::as_str) else {
+    let mut pending = mgr.debounce_seq.lock().await;
+    for row in rows {
+        let (Some(id),Some(ts)) = (row["id"].as_str(), row["ts"].as_i64()) else { continue };
+        let Some((after, latest)) = advance(&mut baseline, &mut pending, id, ts, started) else {
             continue;
         };
-        let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
-        let prev_ts = baseline.get(tid).copied().unwrap_or(0);
-        if ts > prev_ts {
-            baseline.insert(tid.to_string(), ts);
-            let title = r.get("title").and_then(Value::as_str).unwrap_or(tid).to_string();
-            let kind = r.get("kind").and_then(Value::as_str).unwrap_or("direct").to_string();
-            changed.push((tid.to_string(), title, kind, ts));
-        }
-    }
-    drop(baseline);
-
-    for (tid, title, kind, _) in changed.into_iter().take(6) {
-        schedule_thread_debounce(app.clone(), slot.clone(), ticket, epoch, tid, title, kind).await;
+        let turn = Turn {
+            ticket, epoch, slot: slot.clone(), thread_id: id.into(),
+            thread_title: row["title"].as_str().unwrap_or(id).into(),
+            kind: row["kind"].as_str().unwrap_or("direct").into(),
+            after,
+            latest,
+        };
+        schedule(app.clone(), turn, delay);
     }
 }
 
-async fn schedule_thread_debounce(
-    app: AppHandle,
-    slot: String,
+// Keep the lower bound of the whole burst. Never acknowledge work by slicing
+// the list of changed rows. Concurrency is capped only when a worker starts.
+fn advance(
+    seen: &mut std::collections::HashMap<String, i64>,
+    pending: &mut std::collections::HashMap<String, (i64, i64)>,
+    id: &str, ts: i64, started: i64,
+) -> Option<(i64, i64)> {
+    let prior = seen.entry(id.into()).or_insert(started.saturating_sub(1));
+    if ts <= *prior { return None; }
+    let span = pending.entry(id.into()).or_insert((*prior, ts));
+    span.1 = ts;
+    *prior = ts;
+    Some(*span)
+}
+
+struct Turn {
     ticket: u64,
+    slot: String,
     epoch: u64,
     thread_id: String,
     thread_title: String,
     kind: String,
-) {
-    let mgr = app.state::<BotManager>();
-    let debounce_secs = mgr.config.lock().await.debounce_secs;
-    let seq = {
-        let mut timers = mgr.debounce_seq.lock().await;
-        let next = timers.get(&thread_id).copied().unwrap_or(0).saturating_add(1);
-        timers.insert(thread_id.clone(), next);
-        next
-    };
+    after: i64,
+    latest: i64,
+}
 
-    let app_run = app.clone();
+fn schedule(app: AppHandle, turn: Turn, delay: u64) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(debounce_secs)).await;
-        let mgr = app_run.state::<BotManager>();
-        let still_latest = {
-            let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-            let mut timers = mgr.debounce_seq.lock().await;
-            if timers.get(&thread_id).copied() == Some(seq) {
-                timers.remove(&thread_id);
-                true
-            } else {
-                false
-            }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let mgr = app.state::<BotManager>();
+        let lane = {
+            let Some(_lease) = mgr.permit(turn.ticket, &turn.slot).await else { return; };
+            mgr.lanes.lock().await.entry(turn.thread_id.clone()).or_default().clone()
         };
-        if !still_latest {
-            return;
+        let _serial = lane.lock().await;
+        let Ok(_slot) = mgr.turn_slots.acquire().await else { return; };
+        {
+            let Some(_lease) = mgr.permit(turn.ticket, &turn.slot).await else { return; };
+            let mut pending = mgr.debounce_seq.lock().await;
+            if pending.get(&turn.thread_id).map(|p| p.1) != Some(turn.latest) { return; }
+            pending.remove(&turn.thread_id);
         }
-        process_thread_turn(app_run, slot, ticket, epoch, thread_id, thread_title, kind).await;
+        process_thread_turn(app.clone(),turn).await;
     });
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ParallelPageMsg {
+    ts: i64,
     id: String,
     outgoing: bool,
     sender: String,
@@ -128,15 +127,56 @@ struct ParallelPageMsg {
     quote: Option<Value>,
 }
 
-async fn process_thread_turn(
-    app: AppHandle,
-    slot: String,
-    ticket: u64,
-    epoch: u64,
-    thread_id: String,
-    thread_title: String,
-    kind: String,
-) {
+fn incoming_batch<'a>(
+    msgs: &'a [ParallelPageMsg],
+    after: i64,
+    latest: i64,
+    handled: Option<&str>,
+    is_group: bool,
+    bot_name: &str,
+) -> Vec<&'a ParallelPageMsg> {
+    let Some(last) = msgs.last() else { return Vec::new(); };
+    if last.ts != latest { return Vec::new(); }
+    let mut default_batch: Vec<_> = msgs.iter().rev().take_while(|m| {
+        m.ts > after && !m.outgoing && !m.recalled && m.sender_id == last.sender_id
+            && handled != Some(m.id.as_str())
+    }).collect();
+    default_batch.reverse();
+    if !is_group || bot_name.trim().is_empty() {
+        return default_batch;
+    }
+    let addresses_bot = |m: &ParallelPageMsg| -> bool {
+        message_mentions_bot(&m.text, bot_name)
+            || m.quote
+                .as_ref()
+                .and_then(|q| q.get("sender"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(bot_name))
+    };
+    if default_batch.iter().any(|m| addresses_bot(m)) {
+        return default_batch;
+    }
+    // Preserve an @mention / reply to the Bot in a group debounce window even if
+    // another member posted a brief follow-up ("ok") right after it.
+    let window: Vec<_> = msgs
+        .iter()
+        .rev()
+        .take_while(|m| m.ts > after && !m.outgoing && !m.recalled && handled != Some(m.id.as_str()))
+        .collect();
+    if let Some(addressed) = window.iter().find(|m| addresses_bot(m)) {
+        let sid = &addressed.sender_id;
+        let mut targeted: Vec<_> = window
+            .into_iter()
+            .filter(|m| &m.sender_id == sid)
+            .collect();
+        targeted.reverse();
+        return targeted;
+    }
+    default_batch
+}
+
+async fn process_thread_turn(app: AppHandle, turn: Turn) {
+    let Turn { ticket, epoch, slot, thread_id, thread_title, kind, after, latest } = turn;
     let started = Instant::now();
     let mgr = app.state::<BotManager>();
     let state = app.state::<AppState>();
@@ -202,27 +242,40 @@ async fn process_thread_turn(
         }
     }
 
+    let bot_name_hint = if cfg.bot_name.trim().is_empty() {
+        "Teza Bot"
+    } else {
+        cfg.bot_name.as_str()
+    };
     let last_handled_id = mgr.last_handled_msg_id.lock().await.get(&thread_id).cloned();
-    let mut new_incoming: Vec<&ParallelPageMsg> = Vec::new();
-    for m in msgs.iter().rev() {
-        if m.outgoing || m.recalled {
-            break;
-        }
-        if last_handled_id.as_deref() == Some(m.id.as_str()) {
-            break;
-        }
-        new_incoming.push(m);
-    }
-    new_incoming.reverse();
+    let new_incoming = incoming_batch(
+        &msgs,
+        after,
+        latest,
+        last_handled_id.as_deref(),
+        kind == "group",
+        bot_name_hint,
+    );
     if new_incoming.is_empty() {
         return;
     }
+    let trigger_tail_id = msgs.last().map(|m| m.id.clone()).unwrap_or_default();
 
     let latest_msg = *new_incoming.last().unwrap();
+    if kind == "group" && latest_msg.sender_id.is_empty() { return; }
+    if msgs.iter().rev().take_while(|m| m.ts > after)
+        .any(|m| m.outgoing && !m.recalled) {
+        let mut guard = mgr.guard.lock().await;
+        if msgs.iter().rev().take_while(|m| m.ts > after)
+            .any(|m| m.outgoing && !m.recalled && !guard.is_bot_sent_id(&m.id)) {
+            guard.mark_human_takeover(&thread_id, cfg.human_takeover_mins, now);
+            return;
+        }
+    }
     mgr.last_handled_msg_id
         .lock()
         .await
-        .insert(thread_id.clone(), latest_msg.id.clone());
+        .insert(thread_id.clone(), trigger_tail_id.clone());
 
     let combined_text: String = new_incoming
         .iter()
@@ -286,38 +339,15 @@ async fn process_thread_turn(
         .map(|r| r.custom_note.clone())
         .unwrap_or_default();
 
-    // Update heuristic contact style passively on every accepted incoming batch.
-    {
-        let mut mem = mgr.memory.lock().await;
-        let texts: Vec<String> = new_incoming
-            .iter()
-            .map(|m| m.text.clone())
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        update_contact_observation(&mut mem, &sender_id, &sender_name, &texts, None);
-        let _ = save_memory(&state.shared_root, &slot, &mem);
-    }
+    let msgs: Vec<_> = msgs.iter().filter(|m| {
+        !m.recalled && !cfg.blacklist_sender_ids.contains(&m.sender_id)
+    }).collect();
 
     // Immediate keyword handoff check
     if let Some(kw) = detect_handoff_keyword(&combined_text, &role) {
         let reason = format!("Từ khóa yêu cầu người thật: {kw}");
         mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
             .await;
-        let holding = "Mình đã tiếp nhận và báo ngay cho người phụ trách vào hỗ trợ bạn trực tiếp nhé!";
-        drop(lease);
-        if reply_mode == BotReplyMode::Auto {
-            let _ = execute_send_reply(
-                &app,
-                ticket,
-                &slot,
-                epoch,
-                &thread_id,
-                holding,
-                Some(latest_msg.id.clone()),
-                None,
-            )
-            .await;
-        }
         return;
     }
 
@@ -365,10 +395,10 @@ async fn process_thread_turn(
     };
     if mgr.permit(ticket, &slot).await.is_none() { return; }
     let kb_hits = search_knowledge_dir(&role.knowledge_dir, &lookup_query, 4);
-    let web_hits = if role.allow_web_search
-        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&lookup_query))
+    let web_hits = if cfg.web_search_enabled && role.allow_web_search
+        && (role.kind == BotRoleKind::WebLookup || needs_web_search(&latest_msg.text))
     {
-        search_web_snippets(&lookup_query, 4).await
+        search_web_snippets(&latest_msg.text, 4).await
     } else {
         Vec::new()
     };
@@ -376,20 +406,7 @@ async fn process_thread_turn(
     let memory_ctx = {
         let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
         let mem = mgr.memory.lock().await;
-        let sender_ids: Vec<String> = msgs
-            .iter()
-            .rev()
-            .take(12)
-            .filter(|m| !m.outgoing)
-            .map(|m| {
-                if !m.sender_id.trim().is_empty() {
-                    m.sender_id.clone()
-                } else {
-                    thread_id.clone()
-                }
-            })
-            .collect();
-        build_memory_context(&mem, &thread_id, &sender_ids)
+        build_memory_context(&mem, &thread_id, std::slice::from_ref(&sender_id), kind == "group")
     };
 
     let mut prompt = String::new();
@@ -451,16 +468,23 @@ async fn process_thread_turn(
         cfg.smart_model.as_str()
     };
 
-    let ai_res = invoke_sandboxed_ai(
-        &state,
-        system_prompt,
-        &prompt,
-        preferred,
-        fallback,
-        &format!("bot-turn-{slot}-{thread_id}"),
-        &cancel,
-    )
-    .await;
+    let profiles = app.state::<crate::profiles::Profiles>();
+    let slug = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
+    let ai_res = match super::ai_source::resolve(&state, &profiles, &cfg).await {
+        Ok(service) => {
+            if mgr.permit(ticket, &slot).await.is_none() { return; }
+            invoke_sandboxed_ai(
+                &state,
+                service,
+                system_prompt,
+                &prompt,
+                (preferred, fallback),
+                &slug,
+                &cancel,
+            ).await
+        }
+        Err(error) => Err(error),
+    };
 
     let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
@@ -489,28 +513,46 @@ async fn process_thread_turn(
         return;
     };
 
-    let parsed = parse_bot_decision(&raw_reply);
-    if parsed.style_note.is_some() || parsed.topic_note.is_some() {
-        let mut mem = mgr.memory.lock().await;
-        if parsed.style_note.is_some() {
-            update_contact_observation(
-                &mut mem,
-                &sender_id,
-                &sender_name,
-                &[],
-                parsed.style_note.as_deref(),
-            );
+    let mut parsed = parse_bot_decision(&raw_reply);
+    if parsed.action == "react" && !role.allow_reactions {
+        parsed = Default::default();
+    }
+    // Persist the observed style and AI notes together after validating the turn.
+    // Never copy a group's style note into a private profile.
+    let learn_contact = kind != "group" && parsed.action != "ignore";
+    if learn_contact || parsed.topic_note.is_some() {
+        let result = mgr.write_memory(&state.shared_root, &slot, |mem| {
+            if learn_contact {
+                let texts: Vec<_> = new_incoming.iter()
+                    .filter(|m| !m.text.trim().is_empty())
+                    .map(|m| m.text.clone()).collect();
+                update_contact_observation(
+                    mem, &sender_id, &sender_name, &texts, parsed.style_note.as_deref(),
+                );
+            }
+            if parsed.topic_note.is_some() {
+                update_topic_observation(
+                    mem, &thread_id, &thread_title, parsed.topic_note.as_deref(),
+                    new_incoming.len() as u32,
+                );
+            }
+            Ok(())
+        }).await;
+        if result.is_err() {
+            mgr.push_activity(&app, &slot, BotActivityEntry {
+                id: format!("act-mem-{}", now_ms()),
+                ts: now_ms(),
+                thread_id: thread_id.clone(),
+                thread_title: thread_title.clone(),
+                sender_name: sender_name.clone(),
+                role_name: role.name.clone(),
+                action: "error".into(),
+                status: "failed".into(),
+                preview: "Không lưu được bộ nhớ Bot".into(),
+                detail: "Kiểm tra dung lượng và quyền ghi dữ liệu.".into(),
+                latency_ms,
+            }).await;
         }
-        if parsed.topic_note.is_some() {
-            update_topic_observation(
-                &mut mem,
-                &thread_id,
-                &thread_title,
-                parsed.topic_note.as_deref(),
-                new_incoming.len() as u32,
-            );
-        }
-        let _ = save_memory(&state.shared_root, &slot, &mem);
     }
 
     if parsed.action == "ignore" {
@@ -542,6 +584,7 @@ async fn process_thread_turn(
             .unwrap_or_else(|| "Bot đề nghị người thật hỗ trợ".into());
         mgr.push_handoff(&app, &thread_id, &thread_title, &sender_name, &reason, &combined_text)
             .await;
+        return;
     }
 
     let quote_id = if parsed.action == "quote_reply" || kind == "group" {
@@ -550,8 +593,10 @@ async fn process_thread_turn(
         None
     };
 
-    if reply_mode == BotReplyMode::Copilot {
-        let draft = BotPendingDraft {
+    let draft = BotPendingDraft {
+            trigger_id: trigger_tail_id,
+            sender_id: sender_id.clone(),
+            role_id: role.id.clone(),
             id: format!("draft-{}-{}", now_ms(), thread_id),
             profile_key: slot.clone(),
             epoch,
@@ -569,6 +614,7 @@ async fn process_thread_turn(
             used_knowledge: !kb_hits.is_empty(),
             used_ocr: !ocr_text.is_empty(),
         };
+    if reply_mode == BotReplyMode::Copilot {
         {
             let mut drafts = mgr.pending_drafts.lock().await;
             drafts.insert(0, draft.clone());
@@ -604,35 +650,7 @@ async fn process_thread_turn(
         cfg.min_delay_ms
     };
     tokio::time::sleep(Duration::from_millis(jitter)).await;
-    let still_ok = {
-        let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
-        let live_cfg = mgr.config.lock().await;
-        let guard = mgr.guard.lock().await;
-        live_cfg.enabled
-            && !live_cfg.emergency_stopped
-            && !guard.is_human_takeover_active(&thread_id, now_ms())
-    };
-    if !still_ok {
-        return;
-    }
-
-    let send_res = if parsed.action == "react" {
-        let emoji = parsed.emoji.clone().unwrap_or_else(|| "👍".to_string());
-        execute_send_reply(&app, ticket, &slot, epoch, &thread_id, "", Some(latest_msg.id.clone()), Some(emoji)).await
-    } else {
-        execute_send_reply(
-            &app,
-            ticket,
-            &slot,
-            epoch,
-            &thread_id,
-            &parsed.reply_text,
-            quote_id,
-            parsed.emoji.clone(),
-        )
-        .await
-    };
-
+    let send_res = execute_send_reply(&app, ticket, &draft).await;
     let Some(_lease) = mgr.permit(ticket, &slot).await else { return; };
     let status = if send_res.is_ok() { "sent" } else { "failed" };
     let detail = send_res.err().unwrap_or_default();
@@ -656,58 +674,67 @@ async fn process_thread_turn(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Only a live, unchanged incoming message can authorize a side effect.
+fn is_current_trigger(page: &Value, trigger: &str) -> bool {
+    page.get("messages").and_then(Value::as_array).and_then(|r| r.last())
+        .is_some_and(|m| !trigger.is_empty() && m["id"] == trigger
+            && m["outgoing"] == false && m["recalled"] == false)
+}
+
 pub(crate) async fn execute_send_reply(
     app: &AppHandle,
     ticket: u64,
-    slot: &str,
-    epoch: u64,
-    thread_id: &str,
-    text: &str,
-    target_msg_id: Option<String>,
-    emoji: Option<String>,
+    draft: &BotPendingDraft,
 ) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    crate::commands::chat::ensure_not_passcode_locked(&state.passcode_locked)?;
     let mgr = app.state::<BotManager>();
+    let slot = &draft.profile_key;
+    let thread = &draft.thread_id;
     let stopped = "Bot đã dừng hoặc cấu hình đã thay đổi.";
     if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-    if let (Some(em), Some(mid)) = (emoji.as_deref().filter(|s| !s.is_empty()), target_msg_id.as_deref()) {
-        let _ = parallel::query_profile_internal(
-            app,
-            slot,
-            Query::React {
-                epoch,
-                thread: thread_id.to_string(),
-                msg_id: mid.to_string(),
-                emoji: em.to_string(),
-            },
-        )
-        .await;
+    let page = parallel::query_profile_internal(app, slot, Query::Page {
+        epoch: draft.epoch, thread: thread.clone(), before: None, local_only: true
+    }).await?;
+    if !is_current_trigger(&page, &draft.trigger_id) {
+        return Err("Hội thoại đã thay đổi. Hãy kiểm tra tin mới nhất trước khi gửi.".into());
     }
-    if !text.trim().is_empty() {
-        if mgr.permit(ticket, slot).await.is_none() { return Err(stopped.into()); }
-        let sent_val = parallel::query_profile_internal(
-            app,
-            slot,
-            Query::Send {
-                epoch,
-                thread: thread_id.to_string(),
-                text: text.trim().to_string(),
-                reply_to: target_msg_id,
+
+    let query = {
+        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
+        let cfg = mgr.config.lock().await;
+        if cfg.blacklist_thread_ids.contains(thread) || cfg.blacklist_sender_ids.contains(&draft.sender_id)
+            || cfg.thread_rules.get(thread).is_some_and(|rule| !rule.enabled)
+        {
+            return Err("Hội thoại hoặc người gửi đã bị chặn.".into());
+        }
+        let query = match draft.action.as_str() {
+            "react" => {
+                cfg.roles.iter().find(|r| r.id == draft.role_id)
+                    .filter(|r| r.allow_reactions).ok_or("Vai trò không cho phép thả cảm xúc.")?;
+                let emoji = draft.emoji.as_deref().filter(|s| matches!(*s, "❤️" | "👍" | "😆" | "😮"))
+                    .ok_or("Cảm xúc không hợp lệ.")?;
+                Query::React {
+                    epoch: draft.epoch, thread: thread.clone(),
+                    msg_id: draft.trigger_id.clone(), emoji: emoji.to_owned()
+                }
+            }
+            "reply" | "quote_reply" if !draft.reply_text.trim().is_empty() => Query::Send {
+                epoch: draft.epoch, thread: thread.clone(), text: draft.reply_text.trim().to_owned(),
+                reply_to: draft.quote_msg_id.clone(),
             },
-        )
-        .await?;
-        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
-        let sent_id = sent_val.get("id").and_then(Value::as_str);
-        mgr.guard
-            .lock()
-            .await
-            .record_bot_sent(thread_id, sent_id, text, now_ms());
-    } else {
-        let _lease = mgr.permit(ticket, slot).await.ok_or(stopped)?;
-        mgr.guard
-            .lock()
-            .await
-            .record_bot_sent(thread_id, None, "", now_ms());
+            _ => return Err("Phản hồi không hợp lệ.".into()),
+        };
+        let mut guard = mgr.guard.lock().await;
+        guard.reserve_delivery(&cfg, thread, now_ms()).map_err(|reason| {
+            format!("Bot đang tạm dừng hoặc đã đạt giới hạn gửi ({reason}).")
+        })?;
+        query
+    };
+    let sent = parallel::query_profile_internal(app, slot, query).await?;
+    if let Some(_lease) = mgr.permit(ticket, slot).await {
+        mgr.guard.lock().await.record_bot_sent(thread, sent.get("id").and_then(Value::as_str),
+            &draft.reply_text, now_ms());
     }
     let _ = app.emit_to("main", "teza://background-inbox-dirty", slot);
     Ok(())
@@ -732,6 +759,9 @@ impl BotManager {
         reason: &str,
         summary: &str,
     ) {
+        let mins = self.config.lock().await.human_takeover_mins;
+        self.guard.lock().await.mark_human_takeover(thread_id, mins, now_ms());
+        self.pending_drafts.lock().await.retain(|d| d.thread_id != thread_id);
         let alert = BotHandoffAlert {
             id: format!("hoff-{}", now_ms()),
             thread_id: thread_id.to_string(),
@@ -749,5 +779,58 @@ impl BotManager {
         }
         let _ = app.emit_to("main", "teza://bot-handoff", &alert);
         let _ = app.emit_to("main", "teza://bot-status", "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_unchanged_incoming_messages_may_be_sent_against() {
+        let page = |id:&str, out:bool, recalled:bool| serde_json::json!({
+            "messages":[{"id":id,"outgoing":out,"recalled":recalled}]
+        });
+        assert!(is_current_trigger(&page("a",false,false),"a"));
+        assert!(!is_current_trigger(&page("a",false,true),"a"));
+        assert!(!is_current_trigger(&page("a",true,false),"a"));
+        assert!(!is_current_trigger(&page("b",false,false),"a"));
+        assert!(!is_current_trigger(&Value::Null,"a"));
+    }
+    #[test]
+    fn start_and_burst_keep_new_events_and_queue_every_thread() {
+        let mut seen = Default::default();
+        let mut pending = Default::default();
+        assert_eq!(advance(&mut seen,&mut pending,"0",98,100),None);
+        for i in 0..8 {
+            assert_eq!(advance(&mut seen,&mut pending,&i.to_string(),101,100),Some((99,101)));
+        }
+        assert_eq!(pending.len(),8);
+        assert_eq!(advance(&mut seen,&mut pending,"0",101,100),None);
+        assert_eq!(advance(&mut seen,&mut pending,"0",105,100),Some((99,105)));
+    }
+
+    #[test]
+    fn only_new_messages_from_the_latest_sender_can_trigger() {
+        let mk = |ts: i64, sender: &str, text: &str| {
+            serde_json::from_value(serde_json::json!({
+                "ts": ts, "id": ts.to_string(), "senderId": sender, "sender": sender, "text": text,
+                "type": "chat.text", "recalled": false, "outgoing": false
+            }))
+            .unwrap()
+        };
+        let msgs = vec![mk(4, "a", "hi"), mk(5, "b", "hi"), mk(6, "b", "hi")];
+        assert_eq!(incoming_batch(&msgs, 3, 6, None, false, "Long Vũ").len(), 2);
+        assert_eq!(incoming_batch(&msgs, 5, 6, None, false, "Long Vũ").len(), 1);
+        assert!(incoming_batch(&msgs, 3, 6, Some("6"), false, "Long Vũ").is_empty());
+        assert!(incoming_batch(&msgs, 3, 5, None, false, "Long Vũ").is_empty());
+
+        // Group @mention is preserved even when another member says "ok" right after in the same burst.
+        let group_msgs = vec![
+            mk(10, "user_b", "@Long Vũ báo giá giúp mình"),
+            mk(11, "user_c", "ok"),
+        ];
+        let picked = incoming_batch(&group_msgs, 9, 11, None, true, "Long Vũ");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].sender_id, "user_b");
     }
 }
