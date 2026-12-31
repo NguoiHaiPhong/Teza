@@ -68,7 +68,8 @@ export function ParallelInbox({
       if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if (dashboardOpen) {
         e.preventDefault();
-        setDashboardOpen(false);
+        if (tab) setDashboardOpen(false);
+        else select(unified);
         return;
       }
       if (search.trim()) {
@@ -81,7 +82,7 @@ export function ParallelInbox({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [close, dashboardOpen, search]);
+  }, [close, dashboardOpen, search, tab]);
 
   function choose(route: Route) {
     memory.remember(route);
@@ -261,7 +262,10 @@ export function ParallelInbox({
               select(key);
             }
           }}
-          onBackToInbox={() => setDashboardOpen(false)}
+          onBackToInbox={() => {
+            if (tab) setDashboardOpen(false);
+            else select(unified);
+          }}
           onOpenMainWindow={close}
           initialAction={dashboardAction}
           onConsumeInitialAction={() => setDashboardAction(null)}

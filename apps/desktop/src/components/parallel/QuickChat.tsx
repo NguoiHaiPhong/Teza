@@ -69,6 +69,8 @@ export function QuickChat({
   const latestReq = useRef(0);
   const pageRef = useRef(page);
   pageRef.current = page;
+  const pagingRef = useRef(false);
+  const deferredRefreshRef = useRef(false);
   const olderReq = useRef(0);
   const aliveRef = useRef(true);
 
@@ -82,7 +84,11 @@ export function QuickChat({
   }, [id]);
 
   useEffect(() => {
-    if (paging) return;
+    if (pagingRef.current) {
+      deferredRefreshRef.current = true;
+      return;
+    }
+    deferredRefreshRef.current = false;
     const token = ++latestReq.current;
     const previous = pageRef.current;
     const request = previous
@@ -107,7 +113,7 @@ export function QuickChat({
     return () => {
       ++latestReq.current;
     };
-  }, [id, revision, retry, paging]);
+  }, [id, revision, retry]);
 
   useEffect(() => {
     if (!page?.messages.some((m) => m.ttl > 0)) return;
@@ -135,10 +141,11 @@ export function QuickChat({
 
   async function earlier() {
     const first = page?.messages[0];
-    if (!first || paging) return;
+    if (!first || pagingRef.current) return;
     ++latestReq.current;
     const token = ++olderReq.current;
     setOlderFailed(false);
+    pagingRef.current = true;
     setPaging(true);
     try {
       const data = await parallelIpc.page(route, [first.ts, first.id]);
@@ -155,7 +162,14 @@ export function QuickChat({
     } catch {
       if (token === olderReq.current && aliveRef.current) setOlderFailed(true);
     } finally {
-      if (token === olderReq.current && aliveRef.current) setPaging(false);
+      if (token === olderReq.current && aliveRef.current) {
+        pagingRef.current = false;
+        setPaging(false);
+        if (deferredRefreshRef.current) {
+          deferredRefreshRef.current = false;
+          setRetry((n) => n + 1);
+        }
+      }
     }
   }
 
