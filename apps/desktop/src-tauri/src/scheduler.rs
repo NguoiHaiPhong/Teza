@@ -33,6 +33,7 @@ const ERROR_BACKOFF_SECS: u64 = 2;
 #[derive(Debug, Clone)]
 pub struct SchedulerHandle {
     notify: Arc<Notify>,
+    runner: Arc<Mutex<()>>,
 }
 
 impl Default for SchedulerHandle {
@@ -45,12 +46,17 @@ impl SchedulerHandle {
     pub fn new() -> Self {
         Self {
             notify: Arc::new(Notify::new()),
+            runner: Arc::default(),
         }
     }
 
     #[allow(dead_code)]
     pub fn from_notify(notify: Arc<Notify>) -> Self {
-        Self { notify }
+        Self { notify, runner: Arc::default() }
+    }
+
+    fn try_start(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.runner.clone().try_lock_owned().ok()
     }
 
     pub fn notify_arc(&self) -> Arc<Notify> {
@@ -565,6 +571,11 @@ pub fn spawn_scheduler(
     notify: Arc<Notify>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // Recovery is only safe before the first job is claimed. Hold the
+        // per-process account lease for the lifetime of the scheduler task.
+        let Some(_runner) = app.state::<crate::AppState>().scheduler.try_start() else {
+            return;
+        };
         {
             let boot_epoch = app
                 .try_state::<crate::AppState>()
@@ -1878,6 +1889,40 @@ mod tests {
 
         let other = anyhow::anyhow!("network timeout");
         assert!(!is_expired_err(&other));
+    }
+
+    #[test]
+    fn opening_another_view_cannot_recover_an_in_flight_schedule() {
+        use zalo_core::store::{MessageStore, NewScheduledMessageInput};
+        let dir = std::env::temp_dir().join(format!("teza-worker-schedule-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = MessageStore::open(&dir.join("schedule.db")).unwrap();
+        let handle = SchedulerHandle::new();
+        let live = handle.try_start().unwrap();
+        let now = 1_798_765_000_000;
+        let item = store.create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "qa".into(),
+            thread_title: "QA".into(),
+            thread_kind: "direct".into(),
+            text: "fixture".into(),
+            send_at_ts: now,
+            recurrence: "once".into(),
+            misfire_policy: "send_on_resume".into(),
+            misfire_grace_secs: 600,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(store.claim_due_scheduled_messages(now, 10).unwrap()[0].id, item.id);
+        if let Some(_second) = handle.clone().try_start() {
+            store.recover_stuck_sending_schedules(now + 2).unwrap();
+        }
+        assert!(store.claim_due_scheduled_messages(now + 3, 10).unwrap().is_empty());
+        // Another profile and an actual restart must still be allowed.
+        assert!(SchedulerHandle::new().try_start().is_some());
+        drop(live);
+        let _restarted = handle.try_start().unwrap();
+        assert_eq!(store.recover_stuck_sending_schedules(now + 4).unwrap(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
