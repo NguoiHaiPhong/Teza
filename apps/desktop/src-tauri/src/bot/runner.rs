@@ -352,7 +352,7 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     }
 
     let cancel = AiCancelToken::new();
-    let turn_id = format!("bot-{}-{now}", thread_id);
+    let turn_id = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
     mgr.active_cancels
         .lock()
         .await
@@ -469,7 +469,6 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
     };
 
     let profiles = app.state::<crate::profiles::Profiles>();
-    let slug = bot_session_slug(cfg.ai_owner(), &slot, &thread_id);
     let ai_res = match super::ai_source::resolve(&state, &profiles, &cfg).await {
         Ok(service) => {
             if mgr.permit(ticket, &slot).await.is_none() { return; }
@@ -479,13 +478,16 @@ async fn process_thread_turn(app: AppHandle, turn: Turn) {
                 system_prompt,
                 &prompt,
                 (preferred, fallback),
-                &slug,
+                &turn_id,
                 &cancel,
             ).await
         }
         Err(error) => Err(error),
     };
 
+    // Bot requests supply their own context. Release this turn even if a stop or
+    // account switch invalidated its ticket while the provider was responding.
+    super::prompt::shutdown_bot_session(&state, &turn_id).await;
     let Some(lease) = mgr.permit(ticket, &slot).await else { return; };
     mgr.active_cancels.lock().await.remove(&turn_id);
     let latency_ms = started.elapsed().as_millis() as u64;
