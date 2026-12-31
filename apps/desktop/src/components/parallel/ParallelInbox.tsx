@@ -18,6 +18,7 @@ import { profilesIpc } from "../../infrastructure/ipc/profiles";
 import type { ProfilesStoreState } from "./useProfiles";
 import { AccountDashboard } from "./AccountDashboard";
 import { ParallelThreadList } from "./ParallelThreadList";
+import { openInbox } from "./launcher";
 import { QuickChat } from "./QuickChat";
 import { BotStudio } from "../../features/bot";
 
@@ -325,7 +326,8 @@ export function ParallelInbox({
           onReorder={(orderedKeys) => void handleReorder(orderedKeys)}
           onOpenChat={(key) => {
             if (profiles?.some((p) => p.key === key)) {
-              select(key);
+              if (key === activeKey) close();
+              else openInbox({ key });
             }
           }}
           onBackToInbox={() => {

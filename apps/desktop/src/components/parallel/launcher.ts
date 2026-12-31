@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { Target } from "../../domain/parallel";
 import { mediaCache } from "./mediaCache";
 import { InboxMemory } from "../../domain/parallel";
@@ -22,6 +22,7 @@ export function useParallelLauncher(
   uid?: string,
   hasBlockingOverlayRef?: RefObject<boolean>,
 ) {
+  const navigate = useRef<((target: Target) => boolean) | null>(null);
   const onStep = useRef<((step: number) => void) | null>(null);
   const sessionKey = enabled ? (uid ?? "__session__") : "";
   const [state, setState] = useState<{
@@ -52,6 +53,7 @@ export function useParallelLauncher(
     if (!enabled) return;
     function show(event: Event) {
       const nextTarget = (event as CustomEvent<Target>).detail;
+      if (navigate.current?.(nextTarget)) return;
       setState((prev) =>
         prev.sessionKey === sessionKey
           ? { ...prev, target: nextTarget }
@@ -83,8 +85,9 @@ export function useParallelLauncher(
 
   return {
     onStep,
+    navigate,
     memory: effective.memory,
     target: enabled ? effective.target : null,
-    close: () => setState((prev) => ({ ...prev, target: null })),
+    close: useCallback(() => setState((prev) => prev.target ? { ...prev, target: null } : prev), []),
   };
 }

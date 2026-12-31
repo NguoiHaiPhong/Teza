@@ -33,6 +33,7 @@ export const en: Record<TranslationKey, string> = {
   parallelMore: "Show more",
   parallelFrom: "Sending as",
   parallelSend: "Send",
+  workspaceUnavailable: "Cannot open this account. Check the connection and app lock.",
   parallelFailed: "Result unconfirmed. Refresh and check before retrying.",
   parallelRead: "Mark as read",
   parallelPlaceholder: "Write a message · Shift+Enter for a new line",

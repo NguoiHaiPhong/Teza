@@ -193,6 +193,18 @@ export function cycle(keys: string[], current: string, step: number) {
   return keys[(start + step + keys.length) % keys.length];
 }
 
+export function workspaceRoute(target: Target, activeKey: string, worker: boolean, mergedKey: string) {
+  if (target.thread) return;
+  if (target.key && target.key !== mergedKey && target.key !== activeKey) {
+    return { kind: "account", key: target.key } as const;
+  }
+  if (!worker) return;
+  if (target.botStudio) return { kind: "bot" } as const;
+  if (target.addAccount) return { kind: "add" } as const;
+  if (target.manage) return { kind: "manage" } as const;
+  if (target.key === mergedKey) return { kind: "unified" } as const;
+}
+
 export function accountStep(
   profiles: readonly { key: string; active: boolean }[], tab: string | undefined, step: number,
 ) {

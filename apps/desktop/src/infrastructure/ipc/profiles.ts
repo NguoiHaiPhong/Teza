@@ -10,6 +10,7 @@ export interface ProfileRow {
   label: string;
   includeInMerged: boolean;
   active: boolean;
+  coordinator?: boolean;
   home: boolean;
   signedIn: boolean;
   background: boolean;
@@ -25,7 +26,14 @@ export interface SharedUiPrefs {
   lang?: "vi" | "en" | "ko";
 }
 
+export type WorkspaceRoute =
+  | { kind: "account"; key: string }
+  | { kind: "unified" | "manage" | "add" | "bot" };
+
 export const profilesIpc = {
+  openWorkspace: (route: WorkspaceRoute) => invoke<void>("profile_workspace_open", { route }),
+  onWorkspaceReturn: (fn: (route: WorkspaceRoute) => void) =>
+    listen<WorkspaceRoute>("teza://workspace-return", event => fn(event.payload)),
   available: isTauri,
   list: async (): Promise<ProfileRow[]> => isTauri() ? invoke("profiles_list") : [
     { key: "home", uid: "10001", name: "Teza", avatar: "", label: "Chính", includeInMerged: true, active: true, home: true, signedIn: true, background: false, connected: false, notice: 0 },

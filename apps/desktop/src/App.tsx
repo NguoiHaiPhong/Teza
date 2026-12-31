@@ -124,7 +124,7 @@ import { useGroupExit } from "./app/groups/useGroupExit";
 import { useModeration } from "./app/groups/useModeration";
 import { useBootstrap } from "./app/session/useBootstrap";
 import { useReadReceipts } from "./app/conversation/useReadReceipts";
-import { accountStep } from "./domain/parallel";
+import { useAccountWorkspaces } from "./components/parallel/useAccountWorkspaces";
 import { ParallelInbox } from "./components/parallel/ParallelInbox";
 import { openInbox, useParallelLauncher } from "./components/parallel/launcher";
 import { useProfiles } from "./components/parallel/useProfiles";
@@ -324,16 +324,9 @@ export default function App({
     tab: unified,
     dashboardOpen: false,
   });
-  useEffect(() => {
-    parallel.onStep.current = (step) => {
-      const visible = parallel.target ? parallelView.tab : undefined;
-      const next = accountStep(profilesState.profiles ?? [], visible, step);
-      if (!next) return;
-      if (next.primary) parallel.close();
-      else openInbox({ key: next.key });
-    };
-    return () => { parallel.onStep.current = null; };
-  }, [parallel, parallelView.tab, profilesState.profiles]);
+  useAccountWorkspaces(parallel, profilesState.profiles, parallelView.tab, (text) =>
+    feedback.setSocialNotice({ text, tone: "warn" }),
+  );
   const handleReorderAccounts = useCallback(
     (keys: string[]) => {
       if (!profilesIpc.available()) return;
