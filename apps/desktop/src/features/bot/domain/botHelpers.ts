@@ -249,3 +249,29 @@ export function resolvePausedThreadLabel(
   if (fromList) return fromList;
   return threadId;
 }
+
+// Keep in sync with the sender list cap in bot/storage.rs.
+export const MAX_IGNORED_SENDERS = 300;
+
+type SenderChoice = { id: string; title: string; kind: string };
+
+export function senderChoices(
+  threads: readonly SenderChoice[], ignored: readonly string[], search: string,
+) {
+  const query = normalizeFold(search);
+  if (!query || ignored.length >= MAX_IGNORED_SENDERS) return [];
+  const seen = new Set(ignored);
+  const options: SenderChoice[] = [];
+  for (const row of threads) {
+    if (row.kind !== "direct" || !row.id || seen.has(row.id)) continue;
+    if (!row.id.includes(query) && !normalizeFold(row.title).includes(query)) continue;
+    seen.add(row.id);
+    options.push(row);
+    if (options.length === 8) break;
+  }
+  // A group member may have no direct conversation in this profile.
+  if (/^[1-9][0-9]{0,19}$/.test(query) && !ignored.includes(query) && !threads.some(t => t.id === query)) {
+    options.push({ id: query, title: "Thêm bằng UID", kind: "uid" });
+  }
+  return options;
+}

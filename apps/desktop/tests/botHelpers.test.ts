@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   botActionMeta,
+  senderChoices,
   botCanApprove,
   botEmergencyAction,
   botModelSuggestions,
@@ -189,4 +190,23 @@ test("resolvePausedThreadLabel resolves rule title, snapshot title, or falls bac
     "MTL",
   );
   assert.equal(resolvePausedThreadLabel("999", {}, []), "999");
+});
+
+test("ignore choices match direct contacts by folded name without selecting groups or duplicates", () => {
+  const user = { id: "11", title: "Đăng", kind: "direct" };
+  const group = { id: "22", title: "Đăng", kind: "group" };
+  assert.deepEqual(senderChoices([user, group, user], [], " dang "), [user]);
+  assert.deepEqual(senderChoices([user, group], ["11"], "dang"), []);
+  assert.deepEqual(senderChoices([user, group], [], "22"), []);
+  assert.deepEqual(senderChoices([user], [], "11"), [user]);
+  assert.deepEqual(senderChoices([user], [], ""), []);
+});
+
+test("ignore list accepts an explicit UID for a group member without a DM and respects the backend cap", () => {
+  const uid = "12345678901234567890";
+  assert.equal(senderChoices([], [], uid)[0].id, uid);
+  assert.deepEqual(senderChoices([], [uid], uid), []);
+  assert.deepEqual(senderChoices([], [], uid + "9"), []);
+  assert.deepEqual(senderChoices([], [], "unknown"), []);
+  assert.deepEqual(senderChoices([], Array.from({ length: 300 }, (_, n) => String(n)), uid), []);
 });

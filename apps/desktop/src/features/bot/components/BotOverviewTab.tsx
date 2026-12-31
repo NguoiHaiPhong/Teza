@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { BotIgnoredSenders } from "./BotIgnoredSenders";
 import { BotAiSource, useBotAiService } from "./BotAiSource";
 import {
   Bot,
@@ -618,7 +619,7 @@ export function BotOverviewTab({
         >
           <span className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-secondary)" }}>
             <ShieldCheck size={14} style={{ color: "#22c55e" }} />
-            <span>Hạn mức gửi & Quyền tra cứu</span>
+            <span>Hạn mức gửi, bỏ qua người gửi và quyền tra cứu</span>
             <span className="rounded-full px-2 py-0.5 text-[10.5px] font-normal normal-case" style={{ background: "var(--bg-sidebar)" }}>
               Gom {config.debounceSecs}s · Tạm nghỉ {config.humanTakeoverMins}p · {config.maxRepliesPerHourPerThread} lượt/giờ · Web: {config.webSearchEnabled ? "Bật" : "Tắt"}
             </span>
@@ -628,6 +629,13 @@ export function BotOverviewTab({
 
         {limitsOpen && (
           <div className="mt-3 space-y-3 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+            <BotIgnoredSenders
+              key={config.profileKey}
+              profileKey={config.profileKey}
+              ids={config.blacklistSenderIds}
+              locked={locked}
+              onChange={blacklistSenderIds => onSaveConfig({ ...config, blacklistSenderIds })}
+            />
             <label className="flex items-start gap-2 text-xs">
               <input
                 type="checkbox"
