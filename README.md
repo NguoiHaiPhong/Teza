@@ -48,11 +48,11 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 | **Chuyển khoản nhanh từ tin nhắn** | Tự nhận diện STK + ngân hàng + số tiền trong tin nhắn đến → mở mã **VietQR offline tức thì**; lưu sẵn STK cá nhân để gửi nhanh bằng lệnh `/stk` |
 | **Sao chép chữ trên ảnh & chụp màn hình** | **Live Text bôi đen chữ ngay trên ảnh** + **OCR tiếng Việt offline (~106 ms)** ngay trên CPU + **Chụp màn hình toàn cục có Ghim ảnh nổi (`Pin to Screen`)** |
 | **Làm việc đa nhiệm / nhiều màn hình** | Tách **nhiều cửa sổ chat nổi (Pop-out)** + **cửa sổ xem ảnh/video độc lập có ghim luôn trên cùng** + **ghim tin không giới hạn** |
-| **Quản lý nhiều tài khoản cùng lúc** | **Đa tài khoản & Hộp thư chung** với dữ liệu tách biệt, chạy nền nhận tin đồng thời, chuyển tab ngay trên thanh tiêu đề gọn gàng, gán nhãn phân loại và đồng bộ chung cài đặt giao diện/cỡ chữ |
+| **Quản lý nhiều tài khoản cùng lúc** | **Đa tài khoản & Hộp thư chung** với dữ liệu tách biệt, cửa sổ hội thoại đầy đủ riêng cho từng tài khoản, khung chat nhanh đầy đủ Emoji/Sticker/GIF/thoại/tệp kèm xác nhận trước khi gửi và tự nhớ kích thước cửa sổ |
 | **Xử lý cuộc gọi & chép lời trực tiếp** | Điều khiển gọn ngay trong thẻ hội thoại, **thu nhỏ & tắt chuông cuộc gọi đến** khi bận, **ghi âm cuộc gọi theo tài khoản**, **phụ đề trực tiếp (`CC`)** & chép lời tin nhắn thoại offline (*TinyASR*) |
 | **Thông báo gọn đẹp & không mất thông báo điện thoại** | **1–5 thẻ thông báo xếp chồng** tùy chỉnh nhanh + **thông báo nổi ngay trong khung Teza** khi đang ở hội thoại khác; tự ngừng đánh dấu đã đọc khi rời cửa sổ để điện thoại luôn nhận đủ tin |
 | **Chủ động quyền riêng tư & bảo mật** | Tắt trạng thái *"Đang soạn tin"* độc lập 2 chiều, **khóa ứng dụng bằng mã PIN (`Ctrl+L`)**, dữ liệu & kho media trên đĩa **mã hóa hoàn toàn** |
-| **AI, giọng nói, dịch thuật & tiện ích nhóm** | **Trợ lý AI** (tóm tắt, soạn thiệp, **Meme Studio**, MCP/Obsidian), **đọc thông báo tiếng Việt (VieNeu TTS)**, **dịch hàng loạt cả hội thoại** (Việt–Anh–Hàn), **hẹn giờ gửi tin**, **5 Mini Apps** & ghim Web App |
+| **AI, Bot tự động, giọng nói & dịch thuật** | **Trợ lý AI** (tóm tắt, soạn thiệp, **Meme Studio**, MCP/Obsidian), **Bot Studio trả lời tự động đa vai trò** (nhớ ngữ cảnh & phong cách, duyệt tin, bỏ qua người gửi), **đọc thông báo tiếng Việt (VieNeu TTS)**, **dịch cả hội thoại** (Việt–Anh–Hàn), **hẹn giờ gửi tin**, **5 Mini Apps** & ghim Web App |
 | **Mạng nội bộ hạn chế & sao lưu đa máy** | Hỗ trợ **Mạng Relay nội bộ**, **bộ cài Offline**, và **sao lưu đa máy lên Google Drive cá nhân mã hóa đầu cuối (E2EE)** |
 | **Nhẹ, nhanh & minh bạch** | Lõi **Rust + Tauri v2** (~10–15 MB), **100% mã nguồn mở**, không quảng cáo, không máy chủ trung gian lưu tin nhắn |
 
@@ -85,7 +85,7 @@ Bộ cài gọn nhẹ (~10–15 MB), đăng nhập nhanh bằng quét mã QR t�
 - **Tối ưu cho mạng doanh nghiệp / nhà máy:** Hỗ trợ định tuyến qua **Mạng Relay nội bộ** (`litechat-relay`) và hướng dẫn cài đặt hoàn toàn **Offline**.
 
 ### 4. Trợ lý AI, Dịch đa ngôn ngữ, Tìm kiếm siêu tốc & Mini Apps
-- **Trợ lý AI đa động cơ:** Kết nối **Antigravity CLI (ACP)**, **Cloud API** (OpenAI-compatible / Gemini / Anthropic) hoặc **ZeroClaw** để tóm tắt hội thoại, soạn thảo, kết nối **MCP** & **Obsidian Vault** với cơ chế phân quyền và duyệt hành động rõ ràng.
+- **Trợ lý AI đa động cơ & Bot Studio trả lời tự động:** Kết nối **Antigravity CLI (ACP)**, **Cloud API** (OpenAI-compatible / Gemini / Anthropic) hoặc **ZeroClaw** để tóm tắt hội thoại, soạn thảo, kết nối **MCP** & **Obsidian Vault** với cơ chế phân quyền và duyệt hành động rõ ràng; đồng thời cho phép gán tài khoản làm **Bot trả lời tự động đa vai trò** có bộ nhớ hội thoại, đọc ngữ cảnh ảnh/trích dẫn, duyệt trước khi gửi, hạn mức giờ, dừng khẩn cấp và danh sách bỏ qua người gửi.
 - **Dịch đa ngôn ngữ cả hội thoại theo lô lớn:** Giao diện **Tiếng Việt / English / 한국어**; dịch từng tin hoặc cả cuộc hội thoại qua **Trợ lý AI**, **DeepL**, **Gemini**, **Azure Translator**.
 - **Tìm kiếm cụm từ chính xác siêu tốc (`Ctrl + K`):** Tìm ngay tại thanh bên cả hội thoại lẫn tin nhắn nhiều năm đã lưu cục bộ (khớp cụm từ liền kề, không dấu/có dấu ưu tiên đúng dấu tiếng Việt).
 - **5 Mini App văn phòng tích hợp sẵn & Web App nhúng:**
